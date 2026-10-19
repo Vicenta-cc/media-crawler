@@ -1,5 +1,6 @@
 """Opt-in silent-Mac/Linux-display real-kernel identity/storage regression without external traffic."""
 import os
+import sys
 import time
 
 import pytest
@@ -9,6 +10,26 @@ from tools.camoufox_browser import launch_account_context, prepare_account_login
 pytestmark = [pytest.mark.asyncio,
               pytest.mark.skipif(os.getenv('RUN_CAMOUFOX_ENGINE_TESTS') != '1',
                                  reason='requires installed paired Camoufox kernel and desktop/Xvfb')]
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='headed Firefox window lifecycle regression')
+async def test_headed_pages_can_reopen_after_last_tab_and_profile_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv('MEDIACRAWLER_CAMOUFOX_PROFILE_GENERATION', 'headed-last-tab-fixture')
+    saved_identity = None
+    for _ in range(2):
+        context, profile = await launch_account_context('headed-last-tab', tmp_path)
+        try:
+            identity_path = profile['directory'] / 'launch-identity.json'
+            if saved_identity is None:
+                saved_identity = identity_path.read_bytes()
+            assert identity_path.read_bytes() == saved_identity
+            for _ in range(2):
+                for page in list(context.pages):
+                    await page.close()
+                page = await context.new_page()
+                assert await page.evaluate('1 + 1') == 2
+        finally:
+            await context.close()
 
 
 async def test_real_identity_profile_restart_and_explicit_reset(tmp_path, monkeypatch):

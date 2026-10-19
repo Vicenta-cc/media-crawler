@@ -53,6 +53,31 @@ async def test_identity_survives_restart_without_persisting_runtime_env(launcher
 
 
 @pytest.mark.asyncio
+async def test_headed_last_tab_preference_preserves_existing_identity(launcher, monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, "_host_os", lambda: "linux")
+    monkeypatch.setenv("DISPLAY", ":123")
+    monkeypatch.setattr(engine, "_generate_identity", lambda *_: {
+        "env": {"CAMOU_CONFIG_1": "fixed-fixture"}, "args": [],
+        "firefox_user_prefs": {"browser.tabs.closeWindowWithLastTab": True}})
+    first, profile = await engine.launch_account_context("headed", tmp_path)
+    identity_path = profile["directory"] / "launch-identity.json"
+    saved = identity_path.read_bytes()
+    assert json.loads(saved)["options"]["firefox_user_prefs"]["browser.tabs.closeWindowWithLastTab"] is True
+    await first.close()
+
+    monkeypatch.setattr(engine, "_generate_identity", lambda *_: pytest.fail("regenerated identity"))
+    second, resumed = await engine.launch_account_context("headed", tmp_path)
+    try:
+        options = launcher[-1][0]["from_options"]
+        assert options["headless"] is False
+        assert options["firefox_user_prefs"]["browser.tabs.closeWindowWithLastTab"] is False
+        assert identity_path.read_bytes() == saved
+        assert resumed["identity_hash"] == profile["identity_hash"]
+    finally:
+        await second.close()
+
+
+@pytest.mark.asyncio
 async def test_account_lock_and_close_failure_fence(launcher, tmp_path):
     a, _ = await engine.launch_account_context("a", tmp_path)
     underlying = launcher[0][1]

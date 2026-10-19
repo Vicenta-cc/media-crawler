@@ -360,6 +360,13 @@ async def launch_account_context(
         identity = _load_identity(profile, executable, guard)
         options = {
             **identity,
+            # Headed Firefox cannot create another page after its last tab
+            # closes the window. Route probes deliberately close their tabs;
+            # keep the window available without rewriting the saved identity.
+            "firefox_user_prefs": {
+                **identity["firefox_user_prefs"],
+                "browser.tabs.closeWindowWithLastTab": False,
+            },
             "executable_path": executable,
             "headless": headless,
             "user_data_dir": str(profile["directory"]),
