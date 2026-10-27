@@ -13,7 +13,7 @@ def client():
 
 
 @pytest.mark.asyncio
-async def test_media_wait_does_not_spend_global_slot_early(monkeypatch):
+async def test_media_wait_does_not_spend_global_slot_early(tmp_path, monkeypatch):
     monkeypatch.setattr(config,'DY_REQUEST_MIN_INTERVAL',.08)
     monkeypatch.setattr(config,'DY_MEDIA_REQUEST_INTERVAL',.3)
     monkeypatch.setattr(config,'DY_REQUEST_CONCURRENCY',2)
@@ -23,8 +23,8 @@ async def test_media_wait_does_not_spend_global_slot_early(monkeypatch):
         return httpx.Response(200,content=b'fixture',headers={'content-type':'image/jpeg'})
     monkeypatch.setattr(module,'make_async_client',lambda **kw:httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     c=client()
-    await c.get_aweme_media('https://fixture.invalid/media1')
-    media=asyncio.create_task(c.get_aweme_media('https://fixture.invalid/media2'))
+    await c.get_aweme_media('https://fixture.invalid/media1', tmp_path / 'media')
+    media=asyncio.create_task(c.get_aweme_media('https://fixture.invalid/media2', tmp_path / 'media'))
     await asyncio.sleep(.26)
     await c._send('GET','https://fixture.invalid/api')
     await media
@@ -33,21 +33,22 @@ async def test_media_wait_does_not_spend_global_slot_early(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_each_redirect_and_short_url_share_the_same_budget(monkeypatch):
+async def test_each_redirect_and_short_url_share_the_same_budget(tmp_path, monkeypatch):
     def handler(req):
         if req.url.path in ('/media','/short'):
             return httpx.Response(302,headers={'Location':'https://cdn.invalid/final'})
         return httpx.Response(200,content=b'fixture',headers={'content-type':'image/jpeg'})
     monkeypatch.setattr(module,'make_async_client',lambda **kw:httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     c=client()
-    assert await c.get_aweme_media('https://fixture.invalid/media')==b'fixture'
+    assert await c.get_aweme_media('https://fixture.invalid/media', tmp_path / 'media')==tmp_path / 'media'
+    assert (tmp_path / 'media').read_bytes() == b'fixture'
     assert await c.resolve_short_url('https://fixture.invalid/short')=='https://cdn.invalid/final'
     assert c._persistent_gate.state.snapshot()['request_count_last_minute']==3
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation',['api','media','short_url'])
-async def test_429_records_shared_cooldown_without_changing_account(monkeypatch,operation):
+async def test_429_records_shared_cooldown_without_changing_account(tmp_path, monkeypatch,operation):
     requests=[]
     def handler(req):
         requests.append(req)
@@ -57,7 +58,7 @@ async def test_429_records_shared_cooldown_without_changing_account(monkeypatch,
     call={'api':c.request('GET','https://fixture.invalid/api')} if operation=='api' else {}
     with pytest.raises(PlatformRateLimitedError):
         if operation=='api':await call['api']
-        elif operation=='media':await c.get_aweme_media('https://fixture.invalid/media')
+        elif operation=='media':await c.get_aweme_media('https://fixture.invalid/media', tmp_path / 'media')
         else:await c.resolve_short_url('https://fixture.invalid/short')
     other=client();snapshot=other._persistent_gate.state.snapshot()
     assert snapshot['cooldown_until']>=start+359

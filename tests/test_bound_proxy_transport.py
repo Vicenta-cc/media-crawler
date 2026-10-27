@@ -200,7 +200,7 @@ async def test_trial_media_stream_stops_before_accepting_over_cap(tmp_path,monke
         await value.open_context(context)
         client=client_module.DouYinClient(headers={},playwright_page=None,cookie_dict={},bound_proxy_session=value)
         with pytest.raises(CollectionRouteError,match='PROBE_BUDGET_EXHAUSTED'):
-            await client.get_aweme_media('https://cdn.invalid/video',raise_on_error=True)
+            await client.get_aweme_media('https://cdn.invalid/video', tmp_path / 'media',raise_on_error=True)
         assert len(reads)==321  # twenty MiB accepted, one buffered reject chunk.
         state=value.trial_limits.snapshot()
         assert state['media_bytes']==20*1024*1024

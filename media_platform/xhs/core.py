@@ -18,6 +18,7 @@
 # 使用本代码即表示您同意遵守上述原则和LICENSE中的所有条款。
 
 import asyncio
+from pathlib import Path
 import os
 from asyncio import Task
 from typing import Dict, List, Optional
@@ -660,13 +661,12 @@ class XiaoHongShuCrawler(AbstractCrawler):
             url = pic.get("url")
             if not url:
                 continue
-            content = await self.xhs_client.get_note_media(url)
+            output_path = Path(xhs_store.XiaoHongShuImage().make_save_file_name(note_id, f"{picNum}.jpg"))
+            content = await self.xhs_client.get_note_media(url, output_path)
             await self._crawl_sleep(f"fetching image media for note {note_id}")
             if content is None:
                 continue
-            extension_file_name = f"{picNum}.jpg"
             picNum += 1
-            await xhs_store.update_xhs_note_image(note_id, content, extension_file_name)
 
     async def get_notice_video(self, note_item: Dict):
         """Get note videos. Please use get_notice_media
@@ -684,10 +684,9 @@ class XiaoHongShuCrawler(AbstractCrawler):
             return
         videoNum = 0
         for url in videos:
-            content = await self.xhs_client.get_note_media(url)
+            output_path = Path(xhs_store.XiaoHongShuVideo().make_save_file_name(note_id, f"{videoNum}.mp4"))
+            content = await self.xhs_client.get_note_media(url, output_path)
             await self._crawl_sleep(f"fetching video media for note {note_id}")
             if content is None:
                 continue
-            extension_file_name = f"{videoNum}.mp4"
             videoNum += 1
-            await xhs_store.update_xhs_note_video(note_id, content, extension_file_name)

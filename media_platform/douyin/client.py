@@ -22,6 +22,8 @@ import copy
 import json
 import os
 import time
+import tempfile
+from pathlib import Path
 from email.utils import parsedate_to_datetime
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable, Dict, Union, Optional
@@ -45,6 +47,34 @@ from .exception import *
 from .field import *
 from .help import *
 from . import pacing
+
+
+async def _write_media_chunk(output, chunk):
+    """One disk write in flight; cancellation waits before closing its file."""
+    def write_all():
+        remaining = memoryview(chunk)
+        while remaining:
+            written = output.write(remaining)
+            if written is None or written <= 0:
+                raise OSError("media file write made no progress")
+            remaining = remaining[written:]
+
+    pending = asyncio.create_task(asyncio.to_thread(write_all))
+    try:
+        await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # A worker thread cannot be cancelled. Keep the file open until it exits,
+        # including when a second cancellation arrives during cleanup.
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            pending.exception()  # Retrieve any write error; preserve cancellation.
+        raise
 
 
 class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
@@ -221,27 +251,29 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             return await asyncio.to_thread(method, *args, **kwargs)
         return method(*args, **kwargs)
 
-    async def _request_trial_media(self, client, method, url, *, timeout, token, **kwargs):
-        """Bounded accepted bytes; the last network chunk may already be buffered."""
+    async def _request_media(self, client, method, url, *, timeout, output, token=None, **kwargs):
+        """Consume the body inside the request gate; retain only one 64 KiB block."""
         bound = self._bound_proxy_session
-        try:
-            async with client.stream(method, url, timeout=timeout, follow_redirects=False, **kwargs) as response:
-                content = bytearray()
-                mime = response.headers.get('content-type', '').split(';')[0].lower()
-                if response.status_code == 200 and not mime.startswith('text/') and mime not in {
+        async with client.stream(method, url, timeout=timeout, follow_redirects=False, **kwargs) as response:
+            mime = response.headers.get('content-type', '').split(';')[0].lower()
+            written = 0
+            if response.status_code == 200 and not mime.startswith('text/') and mime not in {
                     'application/json', 'application/xml', 'application/xhtml+xml'}:
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        await self._authority_safe_call(bound.trial_limits.reserve_media_bytes, token, len(chunk))
-                        content.extend(chunk)
-                # aiter_bytes is decoded; don't apply Content-Encoding twice.
-                headers = {key: value for key, value in response.headers.items()
-                           if key.lower() not in ('content-encoding', 'content-length')}
-                return httpx.Response(response.status_code, headers=headers, content=bytes(content),
-                                      request=response.request)
-        except RuntimeError:
-            raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if token is not None:
+                        try:
+                            await self._authority_safe_call(bound.trial_limits.reserve_media_bytes, token, len(chunk))
+                        except RuntimeError:
+                            raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
+                    await _write_media_chunk(output, chunk)
+                    written += len(chunk)
+                expected = response.headers.get('content-length')
+                if expected is not None and not response.headers.get('content-encoding') and written != int(expected):
+                    raise httpx.RemoteProtocolError('incomplete media body')
+            response.extensions['media_bytes_written'] = written
+            return response
 
-    async def _send(self, method, url, *, operation='api', timeout=None, follow_redirects=False, trial_media_token=None, **kwargs):
+    async def _send(self, method, url, *, operation='api', timeout=None, follow_redirects=False, trial_media_token=None, media_output=None, **kwargs):
         # Prepare the client/proxy before acquiring a slot; no second pacing wait
         # may separate the shared reservation from the actual transport call.
         await self._refresh_proxy_if_expired()
@@ -264,9 +296,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                             f"account_waited_seconds={account_waited:.3f}"
                         )
                         try:
-                            if trial_media_token is not None:
-                                response = await self._request_trial_media(client, method, url, timeout=timeout,
-                                                                           token=trial_media_token, **kwargs)
+                            if media_output is not None:
+                                response = await self._request_media(client, method, url, timeout=timeout,
+                                    output=media_output, token=trial_media_token, **kwargs)
                             else:
                                 response = await client.request(method, url, timeout=timeout, follow_redirects=False, **kwargs)
                         except httpx.HTTPError as exc:
@@ -681,7 +713,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             cursor = next_cursor
         raise DataFetchError('COLLECTION_INCOMPLETE: creator_page_budget_exceeded')
 
-    async def get_aweme_media(self, url: str, *, raise_on_error: bool = False) -> Union[bytes, None]:
+    async def get_aweme_media(self, url: str, output_path: Path, *, raise_on_error: bool = False) -> Optional[Path]:
         # Do not forward API Host, Cookie or Authorization to another CDN domain.
         headers = {"Referer": "https://www.douyin.com/"}
         if self.headers.get("User-Agent"):
@@ -691,36 +723,50 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         bound = self._bound_proxy_session
         trial = bound.trial_limits if bound is not None else None
         trial_token = None
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
         try:
-            if trial is not None:
-                try:
-                    trial_token = await self._authority_safe_call(trial.begin_media)
-                    remaining = await self._authority_safe_call(trial.media_timeout, trial_token)
-                except RuntimeError:
-                    raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
-                trial_deadline = asyncio.timeout(remaining)
-                try:
-                    async with trial_deadline:
-                        response = await self._send("GET", url, operation='media', headers=headers,
-                            timeout=min(self.timeout, remaining), follow_redirects=True,
-                            trial_media_token=trial_token)
-                except TimeoutError:
-                    if trial_deadline.expired():
+            with tempfile.NamedTemporaryFile(mode="wb", buffering=0, dir=output_path.parent,
+                    prefix="." + output_path.name + ".", suffix=".partial", delete=False) as output:
+                temporary_path = Path(output.name)
+                if trial is not None:
+                    try:
+                        trial_token = await self._authority_safe_call(trial.begin_media)
+                        remaining = await self._authority_safe_call(trial.media_timeout, trial_token)
+                    except RuntimeError:
                         raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
-                    raise
-            else:
-                response = await self._send("GET", url, operation='media', headers=headers,
-                                            timeout=self.timeout, follow_redirects=True)
-            final_host = response.url.host
-            if response.status_code != 200:
-                raise MediaDownloadError("media_http_error", response.status_code,
-                                         retryable=response.status_code in {500, 502, 503, 504})
-            mime = response.headers.get("content-type", "").split(";")[0].lower()
-            if not response.content or mime.startswith("text/") or mime in {
-                "application/json", "application/xml", "application/xhtml+xml"
-            }:
-                raise MediaDownloadError("invalid_media_response", response.status_code)
-            return response.content
+                    trial_deadline = asyncio.timeout(remaining)
+                    try:
+                        async with trial_deadline:
+                            response = await self._send("GET", url, operation='media', headers=headers,
+                                timeout=min(self.timeout, remaining), follow_redirects=True,
+                                trial_media_token=trial_token, media_output=output)
+                    except TimeoutError:
+                        if trial_deadline.expired():
+                            raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
+                        raise
+                else:
+                    response = await self._send("GET", url, operation='media', headers=headers,
+                                                timeout=self.timeout, follow_redirects=True, media_output=output)
+                final_host = response.url.host
+                if response.status_code != 200:
+                    raise MediaDownloadError("media_http_error", response.status_code,
+                                             retryable=response.status_code in {500, 502, 503, 504})
+                mime = response.headers.get("content-type", "").split(";")[0].lower()
+                if not response.extensions.get("media_bytes_written", 0) or mime.startswith("text/") or mime in {
+                    "application/json", "application/xml", "application/xhtml+xml"
+                }:
+                    raise MediaDownloadError("invalid_media_response", response.status_code)
+                if trial_token is not None:
+                    completed_token, trial_token = trial_token, None
+                    try:
+                        await self._authority_safe_call(trial.finish_media, completed_token)
+                    except RuntimeError:
+                        raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
+            temporary_path.replace(output_path)
+            temporary_path = None
+            return output_path
         except DataFetchError:
             # Account verification and platform limits are not CDN candidates.
             raise
@@ -739,11 +785,15 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 )) from None
             return None
         finally:
-            if trial_token is not None:
-                try:
-                    await self._authority_safe_call(trial.finish_media, trial_token)
-                except RuntimeError:
-                    raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
+            try:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+            finally:
+                if trial_token is not None:
+                    try:
+                        await self._authority_safe_call(trial.finish_media, trial_token)
+                    except RuntimeError:
+                        raise await self._authority_safe_call(bound.fail, 'PROBE_BUDGET_EXHAUSTED') from None
 
     async def resolve_short_url(self, short_url: str) -> str:
         """

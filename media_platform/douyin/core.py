@@ -1010,15 +1010,14 @@ class DouYinCrawler(AbstractCrawler):
                 failed_indices.append(source_index)
                 continue
             try:
-                content = await self._download_media_with_retry(url, [2])
+                output_path = Path(douyin_store.DouYinImage().make_save_file_name(aweme_id, f"{source_index:>03d}.jpeg"))
+                content = await self._download_media_with_retry(url, [2], output_path)
             except MediaDownloadError:
                 failed_indices.append(source_index)
                 continue
             if not content:
                 failed_indices.append(source_index)
                 continue
-            extension_file_name = f"{source_index:>03d}.jpeg"
-            await douyin_store.update_dy_aweme_image(aweme_id, content, extension_file_name)
             succeeded += 1
         if failed_indices:
             write_collection_status(
@@ -1032,14 +1031,14 @@ class DouYinCrawler(AbstractCrawler):
             )
             raise CollectionIncompleteError("COLLECTION_INCOMPLETE: incomplete_images")
 
-    async def _download_media_with_retry(self, url: str, budget: list[int]):
+    async def _download_media_with_retry(self, url: str, budget: list[int], output_path: Path):
         """At most one transient retry per URL; callers share the total budget."""
         for attempt in range(2):
             if budget[0] <= 0:
                 raise MediaDownloadError("media_retry_budget_exhausted")
             budget[0] -= 1
             try:
-                return await self.dy_client.get_aweme_media(url, raise_on_error=True)
+                return await self.dy_client.get_aweme_media(url, output_path, raise_on_error=True)
             except MediaDownloadError as exc:
                 if exc.status_code == 429:
                     raise PlatformRateLimitedError("PLATFORM_RATE_LIMITED: media HTTP 429") from exc
@@ -1075,7 +1074,8 @@ class DouYinCrawler(AbstractCrawler):
                 if budget[0] <= 0:
                     break
                 try:
-                    content = await self._download_media_with_retry(url, budget)
+                    output_path = Path(douyin_store.DouYinVideo().make_save_file_name(aweme_id, "video.mp4"))
+                    content = await self._download_media_with_retry(url, budget, output_path)
                 except MediaDownloadError as exc:
                     if exc.status_code == 429:
                         raise PlatformRateLimitedError(
@@ -1084,7 +1084,6 @@ class DouYinCrawler(AbstractCrawler):
                     refresh_needed |= exc.status_code in {403, 410}
                     continue
                 if content:
-                    await douyin_store.update_dy_aweme_video(aweme_id, content, "video.mp4")
                     return
             if generation or not refresh_needed or not config.DY_MEDIA_REFRESH_ON_FAILURE or budget[0] <= 1:
                 break

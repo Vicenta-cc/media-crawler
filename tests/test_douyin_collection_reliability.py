@@ -14,6 +14,7 @@ from media_platform.douyin.exception import (
 )
 from store import douyin as store
 from tools.collection_status import CollectionIncompleteError
+from tests.test_douyin_media_download import file_downloader
 
 
 @pytest.fixture(autouse=True)
@@ -64,9 +65,7 @@ async def test_failed_image_never_emits_content_and_keeps_source_indices(
     value.dy_client.search_info_by_keyword = AsyncMock(
         return_value={"data": [{"aweme_info": post}]}
     )
-    value.dy_client.get_aweme_media = AsyncMock(
-        side_effect=[MediaDownloadError("403", 403), b"ok"]
-    )
+    value.dy_client.get_aweme_media = file_downloader([MediaDownloadError("403", 403), b"ok"])
     sink = AsyncMock()
     images = AsyncMock()
     monkeypatch.setattr(store, "update_douyin_aweme", sink)
@@ -77,7 +76,9 @@ async def test_failed_image_never_emits_content_and_keeps_source_indices(
 
     sink.assert_not_awaited()
     value.batch_get_note_comments.assert_not_awaited()
-    assert images.await_args.args == ("123", b"ok", "001.jpeg")
+    images.assert_not_awaited()
+    assert (tmp_path / "douyin/images/123/001.jpeg").read_bytes() == b"ok"
+    assert not (tmp_path / "douyin/images/123/000.jpeg").exists()
     failure = collection_status(tmp_path, "media")[0]
     assert failure["status"] == "failed"
     assert failure["failed_indices"] == [0]
@@ -85,7 +86,7 @@ async def test_failed_image_never_emits_content_and_keeps_source_indices(
     assert failure["succeeded"] == 1
     assert "https://" not in json.dumps(failure)
 
-    value.dy_client.get_aweme_media = AsyncMock(return_value=b"ok")
+    value.dy_client.get_aweme_media = file_downloader([b"ok", b"ok"])
     await value.get_aweme_media(post)
     assert collection_status(tmp_path, "media")[0]["status"] == "complete"
 

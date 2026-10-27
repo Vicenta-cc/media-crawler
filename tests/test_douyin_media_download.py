@@ -22,8 +22,22 @@ def make_client():
     }, playwright_page=None, cookie_dict={})
 
 
+def file_downloader(outcomes):
+    """Match the new disk-returning client contract in core retry tests."""
+    values = iter(outcomes)
+    async def download(url, output_path, **kwargs):
+        value = next(values)
+        if isinstance(value, BaseException):
+            raise value
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(value)
+        return output_path
+    return AsyncMock(side_effect=download)
+
+
 @pytest.fixture(autouse=True)
-def limits(monkeypatch):
+def limits(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SAVE_DATA_PATH", str(tmp_path / "outputs"))
     monkeypatch.setattr(config, 'DY_MEDIA_REQUEST_INTERVAL', 0)
     monkeypatch.setattr(config, 'DY_MEDIA_MAX_URL_ATTEMPTS', 2)
     monkeypatch.setattr(config, 'DY_MEDIA_REFRESH_ON_FAILURE', True)
@@ -37,7 +51,7 @@ def test_single_url_and_ordered_distinct_alternates():
 
 
 @pytest.mark.asyncio
-async def test_headers_survive_redirect_without_leaking_api_credentials(monkeypatch):
+async def test_headers_survive_redirect_without_leaking_api_credentials(tmp_path, monkeypatch):
     requests = []
     def handler(request):
         requests.append(request)
@@ -46,7 +60,8 @@ async def test_headers_survive_redirect_without_leaking_api_credentials(monkeypa
         return httpx.Response(200, content=b'video', headers={'Content-Type': 'video/mp4'})
     monkeypatch.setattr(client_module, 'make_async_client', lambda **kw:
                         httpx.AsyncClient(transport=httpx.MockTransport(handler)))
-    assert await make_client().get_aweme_media('https://www.douyin.com/play') == b'video'
+    assert await make_client().get_aweme_media('https://www.douyin.com/play', tmp_path / 'media') == tmp_path / 'media'
+    assert (tmp_path / 'media').read_bytes() == b'video'
     assert len(requests) == 2
     for request in requests:
         assert request.headers['User-Agent'] == 'browser-test'
@@ -58,14 +73,14 @@ async def test_headers_survive_redirect_without_leaking_api_credentials(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status,mime,body', [(403, 'text/html', b'denied'),
     (200, 'text/html', b'challenge'), (200, 'video/mp4', b'')])
-async def test_failure_and_fake_success_are_not_saved(monkeypatch, status, mime, body):
+async def test_failure_and_fake_success_are_not_saved(tmp_path, monkeypatch, status, mime, body):
     monkeypatch.setattr(client_module, 'make_async_client', lambda **kw:
         httpx.AsyncClient(transport=httpx.MockTransport(lambda req:
             httpx.Response(status, headers={'Content-Type': mime}, content=body))))
     client = make_client()
-    assert await client.get_aweme_media('https://cdn.example/video') is None
+    assert await client.get_aweme_media('https://cdn.example/video', tmp_path / 'media') is None
     with pytest.raises(MediaDownloadError):
-        await client.get_aweme_media('https://cdn.example/video', raise_on_error=True)
+        await client.get_aweme_media('https://cdn.example/video', tmp_path / 'media', raise_on_error=True)
 
 
 @pytest.mark.asyncio
@@ -75,11 +90,11 @@ async def test_failure_and_fake_success_are_not_saved(monkeypatch, status, mime,
     ([MediaDownloadError('403', 403)] * 4, True, 4, False),
     ([MediaDownloadError('network')] * 2, False, 2, False),
 ])
-async def test_bounded_candidates_refresh_and_rate_limit_stop(
+async def test_bounded_candidates_refresh_and_rate_limit_stop(tmp_path,
         monkeypatch, outcomes, refreshed, downloads, saved):
     crawler = DouYinCrawler()
     crawler.dy_client = make_client()
-    crawler.dy_client.get_aweme_media = AsyncMock(side_effect=outcomes)
+    crawler.dy_client.get_aweme_media = file_downloader(outcomes)
     crawler.dy_client.get_video_by_id = AsyncMock(return_value=item('https://cdn/fresh2', 'https://cdn/fresh1'))
     sink = AsyncMock()
     monkeypatch.setattr(store, 'update_dy_aweme_video', sink)
@@ -90,7 +105,9 @@ async def test_bounded_candidates_refresh_and_rate_limit_stop(
             await crawler.get_aweme_video(item('https://cdn/backup', 'https://cdn/primary'))
     assert crawler.dy_client.get_aweme_media.await_count == downloads
     assert crawler.dy_client.get_video_by_id.await_count == int(refreshed)
-    assert sink.await_count == int(saved)
+    assert sink.await_count == 0  # bytes store is no longer in the media path
+    assert crawler.dy_client.get_aweme_media.await_args.args[1].name == 'video.mp4'
+    assert (tmp_path / 'outputs/douyin/videos/123/video.mp4').exists() == saved
 
 
 @pytest.mark.asyncio
@@ -139,7 +156,7 @@ async def test_media_and_refresh_slots_share_spacing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_media_hop_total_timeout_closes_body_releases_slot_and_tries_backup(monkeypatch):
+async def test_media_hop_total_timeout_closes_body_releases_slot_and_tries_backup(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     closed=[];released=[];calls=[]
     class Body(httpx.AsyncByteStream):
@@ -164,12 +181,13 @@ async def test_media_hop_total_timeout_closes_body_releases_slot_and_tries_backu
     await crawler.get_aweme_video(item('https://backup.example/video','https://slow.example/video'))
     assert calls==['slow.example','backup.example']
     assert closed==[True] and released==['media','media']
-    assert saved.await_args.args[1]==b'backup-video'
+    assert saved.await_count == 0
+    assert (tmp_path / 'outputs/douyin/videos/123/video.mp4').read_bytes() == b'backup-video'
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outer_expires',[False,True])
-async def test_trial_timeout_only_spends_budget_when_its_own_deadline_expires(outer_expires):
+async def test_trial_timeout_only_spends_budget_when_its_own_deadline_expires(tmp_path, outer_expires):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from tools.collection_route import CollectionRouteError
@@ -183,7 +201,7 @@ async def test_trial_timeout_only_spends_budget_when_its_own_deadline_expires(ou
     client._send=send
     expected=CollectionRouteError if outer_expires else MediaDownloadError
     with pytest.raises(expected,match='PROBE_BUDGET_EXHAUSTED' if outer_expires else 'media_total_timeout'):
-        await client.get_aweme_media('https://media.example/video',raise_on_error=True)
+        await client.get_aweme_media('https://media.example/video', tmp_path / 'media',raise_on_error=True)
     assert bound.fail.call_count==int(outer_expires)
     trial.finish_media.assert_called_once_with('token')
 
@@ -199,19 +217,19 @@ async def test_media_safety_and_external_cancel_never_fall_back(monkeypatch,erro
 
 
 @pytest.mark.asyncio
-async def test_media_route_loss_is_not_converted_to_candidate_failure():
+async def test_media_route_loss_is_not_converted_to_candidate_failure(tmp_path):
     from tools.collection_route import CollectionRouteError
     client=make_client()
     client._send=AsyncMock(side_effect=CollectionRouteError('PROXY_REVISION_MISMATCH'))
     with pytest.raises(CollectionRouteError,match='PROXY_REVISION_MISMATCH'):
-        await client.get_aweme_media('https://cdn.example/video',raise_on_error=True)
+        await client.get_aweme_media('https://cdn.example/video', tmp_path / 'media',raise_on_error=True)
     client._send=AsyncMock(side_effect=DataFetchError('ACCOUNT_VERIFY'))
     with pytest.raises(DataFetchError,match='ACCOUNT_VERIFY'):
-        await client.get_aweme_media('https://cdn.example/video',raise_on_error=True)
+        await client.get_aweme_media('https://cdn.example/video', tmp_path / 'media',raise_on_error=True)
 
 
 @pytest.mark.asyncio
-async def test_continuous_media_chunks_outlive_old_timeout_without_extending_httpx_idle(monkeypatch):
+async def test_continuous_media_chunks_outlive_old_timeout_without_extending_httpx_idle(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     closed=[];released=[];http_timeouts=[];gate_timeouts=[]
     class Body(httpx.AsyncByteStream):
@@ -232,13 +250,14 @@ async def test_continuous_media_chunks_outlive_old_timeout_without_extending_htt
     monkeypatch.setattr(client_module,'make_async_client',lambda **kw:httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     client=make_client();client.timeout=.02
     client._persistent_gate=type('Gate',(),{'slot':staticmethod(slot)})()
-    assert await client.get_aweme_media('https://media.example/video',raise_on_error=True)==b'chunk'*5
+    assert await client.get_aweme_media('https://media.example/video', tmp_path / 'media',raise_on_error=True)==tmp_path / 'media'
+    assert (tmp_path / 'media').read_bytes() == b'chunk' * 5
     assert gate_timeouts==[None] and closed==[True] and released==[True]
     assert http_timeouts==[dict(connect=.02,read=.02,write=.02,pool=.02)]
 
 
 @pytest.mark.asyncio
-async def test_httpx_idle_timeout_still_closes_media_and_releases_slot(monkeypatch):
+async def test_httpx_idle_timeout_still_closes_media_and_releases_slot(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     closed=[];released=[]
     class Body(httpx.AsyncByteStream):
@@ -254,26 +273,30 @@ async def test_httpx_idle_timeout_still_closes_media_and_releases_slot(monkeypat
         lambda request:httpx.Response(200,headers={'Content-Type':'video/mp4'},stream=Body()))))
     client=make_client();client._persistent_gate=type('Gate',(),{'slot':staticmethod(slot)})()
     with pytest.raises(MediaDownloadError,match='ReadTimeout'):
-        await client.get_aweme_media('https://media.example/video',raise_on_error=True)
+        await client.get_aweme_media('https://media.example/video', tmp_path / 'media',raise_on_error=True)
     assert closed==[True] and released==[True]
 
 
 @pytest.mark.asyncio
-async def test_trial_remaining_limits_total_media_budget_without_raising_idle_timeout():
+async def test_trial_remaining_limits_total_media_budget_without_raising_idle_timeout(tmp_path):
     from types import SimpleNamespace
     from unittest.mock import Mock
     client=make_client();client.timeout=60
     trial=SimpleNamespace(begin_media=Mock(return_value='token'),media_timeout=Mock(return_value=4),finish_media=Mock())
     client._bound_proxy_session=SimpleNamespace(trial_limits=trial,authority=None)
-    client._send=AsyncMock(return_value=httpx.Response(200,content=b'video',headers={'Content-Type':'video/mp4'},request=httpx.Request('GET','https://media.example/video')))
-    assert await client.get_aweme_media('https://media.example/video',raise_on_error=True)==b'video'
+    async def send(*args, **kwargs):
+        kwargs['media_output'].write(b'video')
+        return httpx.Response(200, extensions={'media_bytes_written': 5}, headers={'Content-Type':'video/mp4'}, request=httpx.Request('GET','https://media.example/video'))
+    client._send=AsyncMock(side_effect=send)
+    assert await client.get_aweme_media('https://media.example/video', tmp_path / 'media',raise_on_error=True)==tmp_path / 'media'
+    assert (tmp_path / 'media').read_bytes() == b'video'
     assert 'media_total_timeout' not in client._send.await_args.kwargs
     assert client._send.await_args.kwargs['timeout']==4
     trial.finish_media.assert_called_once_with('token')
 
 
 @pytest.mark.asyncio
-async def test_external_cancellation_closes_body_and_releases_media_slot(monkeypatch):
+async def test_external_cancellation_closes_body_and_releases_media_slot(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     closed=[];released=[];reading=asyncio.Event()
     class Body(httpx.AsyncByteStream):
@@ -290,7 +313,7 @@ async def test_external_cancellation_closes_body_and_releases_media_slot(monkeyp
     monkeypatch.setattr(client_module,'make_async_client',lambda **kw:httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request:httpx.Response(200,headers={'Content-Type':'video/mp4'},stream=Body()))))
     client=make_client();client._persistent_gate=type('Gate',(),{'slot':staticmethod(slot)})()
-    task=asyncio.create_task(client.get_aweme_media('https://media.example/video',raise_on_error=True))
+    task=asyncio.create_task(client.get_aweme_media('https://media.example/video', tmp_path / 'media',raise_on_error=True))
     await reading.wait();task.cancel()
     with pytest.raises(asyncio.CancelledError):await task
     assert closed==[True] and released==[True]

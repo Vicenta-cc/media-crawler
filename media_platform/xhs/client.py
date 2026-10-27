@@ -19,6 +19,8 @@
 
 import asyncio
 import json
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from urllib.parse import quote, urlencode
 
@@ -40,6 +42,34 @@ from .field import SearchNoteType, SearchSortType
 from .help import get_search_id
 from .extractor import XiaoHongShuExtractor
 from .playwright_sign import sign_with_xhshow
+
+
+async def _write_media_chunk(output, chunk):
+    """One disk write in flight; cancellation waits before closing its file."""
+    def write_all():
+        remaining = memoryview(chunk)
+        while remaining:
+            written = output.write(remaining)
+            if written is None or written <= 0:
+                raise OSError("media file write made no progress")
+            remaining = remaining[written:]
+
+    pending = asyncio.create_task(asyncio.to_thread(write_all))
+    try:
+        await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        # A worker thread cannot be cancelled. Keep the file open until it exits,
+        # including when a second cancellation arrives during cleanup.
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            pending.exception()  # Retrieve any write error; preserve cancellation.
+        raise
 
 
 class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
@@ -204,28 +234,36 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             **kwargs,
         )
 
-    async def get_note_media(self, url: str) -> Union[bytes, None]:
-        # Check if proxy is expired before request
+    async def get_note_media(self, url: str, output_path: Path) -> Optional[Path]:
         await self._refresh_proxy_if_expired()
-
-        async with make_async_client(proxy=self.proxy) as client:
-            try:
-                response = await client.request("GET", url, timeout=self.timeout)
-                response.raise_for_status()
-                if not response.reason_phrase == "OK":
-                    utils.logger.error(
-                        f"[XiaoHongShuClient.get_note_media] request {url} err, res:{response.text}"
-                    )
-                    return None
-                else:
-                    return response.content
-            except (
-                httpx.HTTPError
-            ) as exc:  # some wrong when call httpx.request method, such as connection error, client error, server error or response status code is not 2xx
-                utils.logger.error(
-                    f"[XiaoHongShuClient.get_aweme_media] {exc.__class__.__name__} for {exc.request.url} - {exc}"
-                )  # Keep original exception type name for developer debugging
-                return None
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            async with make_async_client(proxy=self.proxy) as client:
+                async with client.stream("GET", url, timeout=self.timeout) as response:
+                    response.raise_for_status()
+                    if response.reason_phrase != "OK":
+                        return None
+                    with tempfile.NamedTemporaryFile(mode="wb", buffering=0, dir=output_path.parent,
+                            prefix="." + output_path.name + ".", suffix=".partial", delete=False) as output:
+                        temporary_path = Path(output.name)
+                        written = 0
+                        async for chunk in response.aiter_bytes(chunk_size=65536):
+                            await _write_media_chunk(output, chunk)
+                            written += len(chunk)
+                        expected = response.headers.get('content-length')
+                        if expected is not None and not response.headers.get('content-encoding') and written != int(expected):
+                            raise httpx.RemoteProtocolError('incomplete media body')
+                    temporary_path.replace(output_path)
+                    temporary_path = None
+                    return output_path
+        except httpx.HTTPError as exc:
+            utils.logger.error(f"[XiaoHongShuClient.get_note_media] {type(exc).__name__}")
+            return None
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     async def query_self(self) -> Optional[Dict]:
         """
