@@ -96,12 +96,33 @@ async def test_creator_denial_stops_without_retry_or_delivering_empty_success(st
 
 
 def test_diagnostic_never_copies_untrusted_status_or_url_query():
-    result = module.DouYinClient._rejection_diagnostic(
+    result = module.DouYinClient._response_diagnostic(
         httpx.Response(403, text="private-response"),
         {"status_code": "secret-token"},
         "https://www.douyin.com/user/private-creator?token=secret-token",
+        reason="verification_signal",
     )
     assert result["platform_status"] is None
     assert result["endpoint"] == "other"
     assert "private" not in json.dumps(result)
     assert "secret" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,content_type,reason,reported_type", [
+    (b"", "", "empty_body", "missing"),
+    (b"  ", "application/json", "empty_body", "application/json"),
+    (b"<html>private-response</html>", "text/html; private-param=x", "invalid_json", "text/html"),
+    (b"null", "private-type", "json_null", "other"),
+])
+async def test_unreadable_profile_stops_once_with_redacted_metadata(body, content_type, reason, reported_type):
+    value = client()
+    value._send = AsyncMock(return_value=httpx.Response(200, content=body, headers={"Content-Type": content_type}))
+    with pytest.raises(DataFetchError, match="platform response is empty or not valid JSON") as error:
+        await value.get_user_info("private-creator")
+    value._send.assert_awaited_once()
+    diagnostic = json.loads(str(error.value).split(": ", 1)[1])
+    assert diagnostic == {
+        "endpoint": "creator_profile", "http_status": 200, "platform_status": None,
+        "reason": reason, "body_bytes": len(body), "content_type": reported_type,
+    }

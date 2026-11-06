@@ -345,8 +345,10 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
         try:
             payload = response.json()
-        except (ValueError, json.JSONDecodeError):
+            missing_reason = "json_null"
+        except ValueError:
             payload = None
+            missing_reason = "invalid_json" if response.content.strip() else "empty_body"
 
         if self._requires_verification(response, payload):
             bound_proxy_session = getattr(self, "_bound_proxy_session", None)
@@ -357,24 +359,24 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 bound_proxy_session._stopped = "PROXY_UNAVAILABLE"
             # Preserve the stop/cooldown signal, but do not describe every HTTP
             # denial as proof of a CAPTCHA. Never log raw bodies, URLs or cookies.
-            diagnostic = self._rejection_diagnostic(response, payload, url)
+            diagnostic = self._response_diagnostic(response, payload, url, reason="verification_signal")
             message = "ACCOUNT_VERIFY: " + json.dumps(diagnostic, ensure_ascii=False)
             utils.logger.error(message)
             raise DataFetchError(message)
         if response.status_code >= 400:
             raise DataFetchError(f"HTTP {response.status_code}")
         if payload is None:
-            raise DataFetchError("platform response is empty or not valid JSON")
+            diagnostic = self._response_diagnostic(response, payload, url, reason=missing_reason)
+            raise DataFetchError("platform response is empty or not valid JSON: " + json.dumps(diagnostic))
         return payload
 
     @staticmethod
-    def _rejection_diagnostic(response: httpx.Response, payload: Any, url: str) -> Dict:
+    def _response_diagnostic(response: httpx.Response, payload: Any, url: str, *, reason: str) -> Dict:
         endpoints = {
             "/aweme/v1/web/user/profile/other/": "creator_profile",
             "/aweme/v1/web/aweme/post/": "creator_posts",
             "/aweme/v1/web/aweme/detail/": "post_detail",
         }
-        reason = "verification_signal"
         if response.status_code in (401, 403):
             reason = "http_unauthorized" if response.status_code == 401 else "http_forbidden"
             # Only recognize known gateway messages, not arbitrary user content.
@@ -385,7 +387,10 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 reason = "gateway_missing_signature"
         data = payload if isinstance(payload, dict) else {}
         status = data.get("status_code")
+        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        known_types = {"text/html", "text/plain", "application/json", "application/octet-stream"}
         return {
+            "content_type": media_type if media_type in known_types else ("other" if media_type else "missing"),
             "endpoint": endpoints.get(urllib.parse.urlsplit(str(url)).path, "other"),
             "http_status": response.status_code,
             "platform_status": status if type(status) is int else None,
