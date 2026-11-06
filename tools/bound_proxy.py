@@ -1,4 +1,4 @@
-"""Fixed collection route, isolated exit probes and shared finite echo budget."""
+"""Fixed collection route, isolated exit probes and shared echo limits."""
 import asyncio
 import fcntl
 import hashlib
@@ -22,6 +22,8 @@ from tools.collection_route import (
 
 
 BROWSER_ECHO_TIMEOUT_SECONDS = 30
+# Category counter column, position in a usage checkpoint, and maximum reservations.
+PROBE_CATEGORY_LIMITS = {'open': ('opens', 1, 10), 'tick': ('ticks', 2, 24), 'boundary': ('boundaries', 3, 12)}
 
 
 def _error(code='PROXY_CONFIG_INVALID'):
@@ -148,32 +150,70 @@ class SharedProbeBudget:
     One execution/trial ID must be passed unchanged to every participating child.
     Failed attempts spend reserved budget. No clear/refund operation exists.
     """
-    def __init__(self, db_path, budget_id, *, max_calls=96):
+    def __init__(self, db_path, budget_id, *, max_calls=96, window_seconds=None):
         from tools.authority_ledger import deny_worker_database
         deny_worker_database()
         if not isinstance(budget_id, str) or not budget_id or len(budget_id) > 128 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-' for c in budget_id):
             _error()
         if type(max_calls) is not int or max_calls < 4 or max_calls > 96:
             _error()
+        if window_seconds is not None and (type(window_seconds) not in (float, int)
+                or not math.isfinite(window_seconds) or not 0 < window_seconds <= 3600):
+            _error()
         self.db_path, self.budget_id, self.max_calls = str(db_path), budget_id, max_calls
+        self.window_seconds = window_seconds
         try:
             with self._connect() as db:
+                db.execute('BEGIN IMMEDIATE')
                 db.execute('CREATE TABLE IF NOT EXISTS collection_probe_budget (budget_id TEXT PRIMARY KEY, max_calls INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, initial INTEGER NOT NULL DEFAULT 0, opens INTEGER NOT NULL DEFAULT 0, ticks INTEGER NOT NULL DEFAULT 0, boundaries INTEGER NOT NULL DEFAULT 0)')
                 db.execute('CREATE TABLE IF NOT EXISTS collection_route_health (proxy_id TEXT NOT NULL, config_revision INTEGER NOT NULL, stop_code TEXT NOT NULL, PRIMARY KEY(proxy_id,config_revision))')
                 db.execute('CREATE TABLE IF NOT EXISTS collection_probe_baseline (budget_id TEXT NOT NULL, proxy_id TEXT NOT NULL, config_revision INTEGER NOT NULL, ip TEXT NOT NULL, PRIMARY KEY(budget_id,proxy_id,config_revision))')
                 db.execute('INSERT OR IGNORE INTO collection_probe_budget(budget_id,max_calls) VALUES(?,?)', (budget_id, max_calls))
-                if db.execute('SELECT max_calls FROM collection_probe_budget WHERE budget_id=?', (budget_id,)).fetchone()[0] != max_calls:
+                row = db.execute('SELECT max_calls,used,opens,ticks,boundaries FROM collection_probe_budget WHERE budget_id=?', (budget_id,)).fetchone()
+                if row[0] != max_calls:
                     _error()
+                if window_seconds is not None:
+                    db.execute('CREATE TABLE IF NOT EXISTS collection_probe_windows (budget_id TEXT PRIMARY KEY, seconds REAL NOT NULL, history TEXT NOT NULL)')
+                    # Pre-upgrade charges have no timestamps. Count them in the first window.
+                    history = json.dumps([[time.time(), *row[1:]]])
+                    db.execute('INSERT OR IGNORE INTO collection_probe_windows VALUES(?,?,?)', (budget_id, window_seconds, history))
+                    if db.execute('SELECT seconds FROM collection_probe_windows WHERE budget_id=?', (budget_id,)).fetchone()[0] != window_seconds:
+                        _error()
         except sqlite3.Error:
             raise CollectionRouteError('PROXY_UNAVAILABLE') from None
 
     def _connect(self):
         return sqlite3.connect(self.db_path, timeout=.2)
 
+    def _window_usage(self, db, totals, now):
+        raw, = db.execute('SELECT history FROM collection_probe_windows WHERE budget_id=?', (self.budget_id,)).fetchone()
+        history = json.loads(raw)
+        # Keep one cumulative checkpoint at/before the cutoff, then only the
+        # still-active reservations (at most max_calls / 2). This is bounded
+        # even across process restarts. Wall-clock rollback delays replenishment.
+        cutoff = now - self.window_seconds
+        anchor = 0
+        for index, entry in enumerate(history):
+            if entry[0] <= cutoff:
+                anchor = index
+        history = history[anchor:]
+        previous = history[-1][1:]
+        if len(previous) != len(totals) or any(new < old for new, old in zip(totals, previous)):
+            _error('PROXY_UNAVAILABLE')
+        if previous != totals:
+            # A lifetime-budget or older process may share this execution ID.
+            history.append([max(now, history[-1][0]), *totals])
+        baseline = history[0][1:] if history[0][0] <= cutoff else [0, 0, 0, 0]
+        return history, [total - past for total, past in zip(totals, baseline)]
+
+    def _save_window(self, db, history):
+        db.execute('UPDATE collection_probe_windows SET history=? WHERE budget_id=?',
+                   (json.dumps(history, separators=(',', ':')), self.budget_id))
+
     def reserve(self, category, *, use_remaining=False):
-        """Return pairs, optionally reallocating unused total budget to login opens."""
-        if (category not in ('open', 'tick', 'boundary') or type(use_remaining) is not bool
-                or (use_remaining and category != 'open')):
+        """Reserve before probing; login may reallocate unused lifetime budget."""
+        if (not isinstance(category, str) or category not in PROBE_CATEGORY_LIMITS or type(use_remaining) is not bool
+                or (use_remaining and (category != 'open' or self.window_seconds is not None))):
             _error()
         try:
             with self._connect() as db:
@@ -181,14 +221,28 @@ class SharedProbeBudget:
                 maximum, used, initial, opens, ticks, boundaries = db.execute('SELECT max_calls,used,initial,opens,ticks,boundaries FROM collection_probe_budget WHERE budget_id=?', (self.budget_id,)).fetchone()
                 first = category == 'open' and not initial
                 pairs = 2 if first else 1
-                counter, limit = {'open': (opens, 10), 'tick': (ticks, 24), 'boundary': (boundaries, 12)}[category]
-                if used + 2 * pairs > maximum or (not first and counter >= limit and not use_remaining):
+                totals = [used, opens, ticks, boundaries]
+                now = time.time()
+                history = None
+                usage = totals
+                if self.window_seconds is not None:
+                    history, usage = self._window_usage(db, totals, now)
+                column, position, limit = PROBE_CATEGORY_LIMITS[category]
+                if usage[0] + 2 * pairs > maximum or (not first and usage[position] >= limit and not use_remaining):
+                    if history is not None:
+                        # Commit any newly observed legacy charges even on refusal.
+                        self._save_window(db, history)
+                        db.commit()
                     _error('PROBE_BUDGET_EXHAUSTED')
-                column = {'open': 'opens', 'tick': 'ticks', 'boundary': 'boundaries'}[category]
                 if first:
                     db.execute('UPDATE collection_probe_budget SET used=used+4,initial=1 WHERE budget_id=?', (self.budget_id,))
                 else:
                     db.execute('UPDATE collection_probe_budget SET used=used+2,' + column + '=' + column + '+1 WHERE budget_id=?', (self.budget_id,))
+                    totals[position] += 1
+                if history is not None:
+                    totals[0] += 2 * pairs
+                    history.append([max(now, history[-1][0]), *totals])
+                    self._save_window(db, history)
                 return pairs
         except sqlite3.Error:
             raise CollectionRouteError('PROXY_UNAVAILABLE') from None
@@ -325,7 +379,15 @@ class BoundProxySession:
             from tools.request_authority import RemoteBudget
             self.budget = RemoteBudget(self.authority)
         else:
-            self.budget = SharedProbeBudget(snapshot.scheduler_db_path, budget_id or os.getenv('MEDIACRAWLER_PROXY_PROBE_BUDGET_ID', ''), max_calls=max_calls)
+            # At defaults the caps cover an hour. Smaller configured budgets
+            # must also allow the first four echo calls and the next heartbeat.
+            ordinary_collection = (snapshot.managed and not effective_trial_id and not maintenance_only
+                                   and not login_bootstrap and not snapshot.recovery_claim)
+            tick_limit = PROBE_CATEGORY_LIMITS['tick'][2]
+            heartbeat_slots = min(tick_limit, max(1, (max_calls - 4) // 2))
+            window = min(3600, min(ttl, 275) * 0.9 * heartbeat_slots)
+            self.budget = SharedProbeBudget(snapshot.scheduler_db_path, self._budget_identity,
+                max_calls=max_calls, window_seconds=window if ordinary_collection else None)
         self.stop_checker = stop_checker
         self.verify = verify
         self._http_client_factory = http_client_factory or httpx.AsyncClient
@@ -385,7 +447,10 @@ class BoundProxySession:
     def _next_probe_delay(self):
         pause = self.guard.ttl
         if self.snapshot.managed:
-            pause = min(pause, max(1, self._lease_ack['expires_at']-time.time()-25))
+            expires = self._lease_ack['expires_at']
+            # At the resource deadline there is no later ticket to renew.
+            lead = 0 if expires == self.snapshot.expires_at else 25
+            pause = min(pause, max(1, expires - time.time() - lead))
         return pause
 
     async def check_stop_async(self):
@@ -437,7 +502,8 @@ class BoundProxySession:
             with self._lease_lock:
                 if self._lease_ack['expires_at'] <= time.time() and not self._lease_renewer:
                     _error('PROXY_UNAVAILABLE')
-                if self._lease_ack['expires_at'] - time.time() < 30:
+                expires = self._lease_ack['expires_at']
+                if expires - time.time() < 30 and expires != self.snapshot.expires_at:
                     previous = self._lease_ack
                     renewed = self._lease_renewer(previous) if self._lease_renewer else obtain_route_ack(self.snapshot, previous_ack=previous)
                     if type(renewed.get('lease_version')) is not int or renewed['lease_version'] <= previous['lease_version']:
@@ -820,9 +886,13 @@ class BoundProxySession:
                     use_remaining=self._login_bootstrap and category == 'open'))
             else:
                 pairs = self.budget.reserve(category, use_remaining=self._login_bootstrap and category == 'open')
+            # The shared reservation already charged the full attempt, including
+            # both sends. A second lifetime debit here would stop healthy runs.
+            if type(pairs) is not int or pairs not in (1, 2) or (pairs == 2 and category != 'open'):
+                _error('PROXY_UNAVAILABLE')
             for _ in range(pairs):
-                # Shared budget is authority; per-process guard mirrors this usage.
-                self.guard.reserve_pair()
+                if not self.authority and self.budget.window_seconds is None:
+                    self.guard.reserve_pair()
                 try:
                     browser_ip = await self._browser_sample()
                 except CollectionRouteError as browser_error:
@@ -861,7 +931,7 @@ class BoundProxySession:
                     self._event('ROUTE_OBSERVED', receipt)
                     self._receipt_delivered = emit_probe_receipt(self.snapshot, receipt)
                 self.receipt = receipt
-            if not self.maintenance_only and self.snapshot.expires_at is not None:
+            if not self.maintenance_only and (self.snapshot.expires_at is not None or self.snapshot.managed_direct):
                 self._gate = await asyncio.to_thread(self._make_gate) if self.authority else self._make_gate()
                 if self.trial_limits is None and not self.authority:
                     from tools.trial_limits import from_env

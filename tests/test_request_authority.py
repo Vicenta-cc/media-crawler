@@ -158,10 +158,9 @@ class Worker:
         if snap.managed:
             from tools.collection_route import route_ack
             now = time.time()
-            ack = route_ack(snap,owner_id=snap.owner_id,lease_version=snap.lease_version,
-                now=now,ttl=min(300,snap.expires_at-now))
-            # Explicit fixture-owner ticket, never an implicit server fallback.
-            initial_options['initial_ack']={**ack,'expires_at':min(snap.expires_at,now+300)}
+            ttl = 300 if snap.expires_at is None else min(300, snap.expires_at - now)
+            initial_options['initial_ack'] = route_ack(snap, owner_id=snap.owner_id,
+                lease_version=snap.lease_version, now=now, ttl=ttl)
         RequestScheduler(snap.scheduler_db_path,min_interval=0,per_minute=policy.get('per_minute',100),media_interval=0)
         self.handle=owner.open_authority(snap,crawler_root=Path.cwd(),session_options=dict(
             echo_url='https://echo.invalid/ip',budget_id='testbudget',trial_id='sharedtrial',
@@ -459,6 +458,28 @@ def test_managed_short_lived_snapshot_owner_ack_uses_one_clock_sample(tmp_path):
         worker.close()
 
 
+@pytest.mark.parametrize('mode', ['legacy_direct', 'direct_degraded'])
+def test_open_ended_direct_route_reserves_and_consumes_via_authority_fd(tmp_path, mode):
+    from dataclasses import replace
+    from tools.collection_route import snapshot_digest
+
+    base = route(tmp_path)
+    ip = base.observed_exit_ip
+    snap = replace(base, route_mode=mode, expires_at=None, host='direct.invalid', port=1,
+        username='', password='', proxy_id='service-direct', operation_id='operation',
+        owner_id='owner', lease_id='lease', lease_version=1, context_id='context', exit_generation=1,
+        scope_ids=tuple(sorted(['dy', 'dy:account:'+base.account_id, 'dy:service_exit:'+ip, 'dy:exit:'+ip])))
+    snap = replace(snap, snapshot_digest=snapshot_digest(snap))
+    worker = Worker(snap)
+    try:
+        reserved = worker.call('reserve', dict(operation='api', lease_seconds=10))
+        assert reserved['ok'] and reserved['result']['delay'] == 0
+        assert worker.call('consume', dict(grant=reserved['result']['grant']))['ok']
+        assert worker.call('release', dict(scope_tokens=reserved['result']['scope_tokens']))['ok']
+    finally:
+        worker.close()
+
+
 def test_login_request_kinds_are_fixed_and_charged_without_accepting_arbitrary_operations(tmp_path):
     worker=Worker(route(tmp_path))
     try:
@@ -473,17 +494,18 @@ def test_login_request_kinds_are_fixed_and_charged_without_accepting_arbitrary_o
 
 
 @pytest.mark.asyncio
-async def test_authority_renewed_ticket_updates_periodic_probe_deadline(monkeypatch,tmp_path):
+@pytest.mark.parametrize('mode,rounds', [('proxy_required',2), ('legacy_direct',8), ('direct_degraded',8)])
+async def test_authority_renewed_ticket_updates_periodic_probe_deadline(monkeypatch,tmp_path,mode,rounds):
     import threading
     from types import SimpleNamespace
     from dataclasses import replace
     from tools.bound_proxy import BoundProxySession
     from tools.collection_route import route_ack
     start=time.time(); clock=[start]
-    snap=replace(route(tmp_path),expires_at=start+1200,operation_id='operation',owner_id='owner',
+    snap=replace(route(tmp_path),route_mode=mode,expires_at=start+1200 if mode=='proxy_required' else None,
+        operation_id='operation',owner_id='owner',
         lease_id='lease',lease_version=1,snapshot_digest='a'*64,context_id='context')
     initial=route_ack(snap,owner_id='owner',lease_version=1,now=start,ttl=300)
-    initial={**initial,'expires_at':start+300}
     renewals=[]
     def renew(prior):
         renewals.append(prior['lease_version'])
@@ -500,20 +522,45 @@ async def test_authority_renewed_ticket_updates_periodic_probe_deadline(monkeypa
     child.authority=Remote()
     monkeypatch.setattr(time,'time',lambda:clock[0])
     assert child._next_probe_delay()==275
-    for expected_version in (2,3):
+    for expected_version in range(2,rounds+2):
         clock[0]+=275
         await child.check_stop_async()
         assert child._lease_ack['lease_version']==expected_version
         assert child._next_probe_delay()==275
         await child.check_stop_async()
         assert child._lease_ack['lease_version']==expected_version
-    assert renewals==[1,2]
+    assert renewals==list(range(1,rounds+1))
     previous=dict(child._lease_ack)
     for bad in ({**previous,'owner_id':'other'}, {**previous,'lease_version':1},
-            {**previous,'expires_at':snap.expires_at+1}):
+            {**previous,'expires_at':clock[0]+301}):
         with pytest.raises(RuntimeError):
             child._accept_authority_ticket({'ack':bad})
     assert child._lease_ack==previous
+    child.stop_checker=lambda: 'PROXY_UNAVAILABLE'
+    with pytest.raises(RuntimeError, match='PROXY_UNAVAILABLE'):
+        await child.check_stop_async()
+
+
+@pytest.mark.parametrize('mode', ['proxy_required', 'legacy_direct'])
+def test_final_ticket_is_valid_until_frozen_resource_deadline(tmp_path, monkeypatch, mode):
+    from dataclasses import replace
+    from tools.bound_proxy import BoundProxySession
+    from tools.collection_route import route_ack
+
+    start = time.time()
+    snap = replace(route(tmp_path), route_mode=mode, expires_at=start+100,
+        operation_id='operation', owner_id='owner', lease_id='lease', lease_version=1,
+        snapshot_digest='a'*64, context_id='context')
+    initial = route_ack(snap, owner_id='owner', lease_version=1, now=start, ttl=100)
+    session = BoundProxySession(snap, authority_owner=True, ack=initial,
+        lease_renewer=lambda _: pytest.fail('renewing past the resource deadline'),
+        echo_url='https://echo.invalid/ip', budget_id='final-ticket')
+    monkeypatch.setattr(time, 'time', lambda: start+90)
+    session.check_stop()
+    assert session._next_probe_delay() == 10
+    monkeypatch.setattr(time, 'time', lambda: start+100)
+    with pytest.raises(RuntimeError, match='PROXY_UNAVAILABLE'):
+        session.check_stop()
 
 
 def test_managed_owner_authority_requires_explicit_trusted_initial_ticket_before_db(tmp_path,monkeypatch):

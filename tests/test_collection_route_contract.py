@@ -340,6 +340,16 @@ def test_managed_route_roundtrip_digest_and_ack_are_bound():
     assert error.value.code == 'PROXY_REVISION_MISMATCH'
 
 
+@pytest.mark.parametrize('mode', ['proxy_required', 'proxy_preferred'])
+def test_managed_proxy_requires_a_finite_resource_deadline(mode):
+    snap = replace(managed_snapshot(), route_mode=mode, expires_at=None)
+    snap = replace(snap, snapshot_digest=route.snapshot_digest(snap))
+    with pytest.raises(route.CollectionRouteError, match='PROXY_UNAVAILABLE'):
+        route.serialize_route(snap)
+    with pytest.raises(route.CollectionRouteError, match='PROXY_UNAVAILABLE'):
+        route.route_ack(snap, owner_id='app-1', lease_version=2, now=100.0, ttl=30)
+
+
 def test_managed_route_requires_exit_generation_on_probe_receipt():
     snap = managed_snapshot()
     receipt = route.ProbeReceipt(snap.proxy_id, snap.config_revision, 'ctx-1',

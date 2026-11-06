@@ -1,6 +1,7 @@
 """Automatic browser admission must distinguish safety pauses from transport faults."""
 from dataclasses import replace
 import errno
+import json
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -23,18 +24,20 @@ class BusinessContext(FakeContext):
 
 
 def managed_session(tmp_path, *, account='a', proxy='p', exit_ip='203.0.113.10',
-                    mode='proxy_required', generation=1, safety_db=''):
+                    mode='proxy_required', generation=1, safety_db='', login_bootstrap=False):
     value = replace(snapshot(tmp_path, proxy_id=proxy, exit_ip=exit_ip),
         account_id=account, profile_key=route.derive_profile_key(account), route_mode=mode,
         operation_id='operation-' + account, lease_id='lease-' + account, lease_version=1,
         owner_id='owner', exit_generation=generation, context_id='context-' + account,
-        safety_db_path=str(safety_db) if safety_db else '',
+        safety_db_path=str(safety_db) if safety_db else '', login_bootstrap=login_bootstrap,
         scope_ids=route.derive_scope_ids('dy', account, proxy, exit_ip))
-    if mode == 'direct_degraded':
-        value = replace(value, username='', password='', proxy_id='service-direct',
+    if mode in {'direct_degraded', 'legacy_direct'}:
+        value = replace(value, username='', password='', proxy_id='service-direct', expires_at=None,
+            host='direct.invalid', port=1,
             scope_ids=tuple(sorted(['dy', 'dy:account:' + account,
                 'dy:exit:' + exit_ip, 'dy:service_exit:' + exit_ip])))
     value = replace(value, snapshot_digest=route.snapshot_digest(value))
+    value = route.validate_route_envelope(json.loads(route.serialize_route(value)), account_id=account)
     session = BoundProxySession(value, echo_url='https://echo.invalid/ip',
         budget_id='budget-' + account, ack=route.route_ack(value, owner_id='owner', lease_version=1, ttl=60),
         http_client_factory=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(
@@ -81,11 +84,12 @@ async def test_http_429_blocks_automatic_requests_for_neighbors_and_independent_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['legacy_direct', 'direct_degraded'])
 @pytest.mark.parametrize('blocked_scope', ['platform', 'account', 'exit', 'service_exit'])
 async def test_each_scope_cooldown_denies_rendering_without_spending_business_budget(
-        tmp_path, monkeypatch, blocked_scope):
+        tmp_path, monkeypatch, blocked_scope, mode):
     from tools.persistent_request_gate import enter_cooldown_scopes
-    session, context = managed_session(tmp_path, mode='direct_degraded')
+    session, context = managed_session(tmp_path, mode=mode)
     try:
         await session.open_context(context)
         names = {'platform': 'dy', 'account': 'dy:account:a', 'exit': 'dy:exit:203.0.113.10',
@@ -124,7 +128,7 @@ def safety_contract(path, session):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['proxy_required', 'direct_degraded'])
+@pytest.mark.parametrize('mode', ['proxy_required', 'direct_degraded', 'legacy_direct'])
 async def test_canonical_pause_stops_locally_then_trusted_recovery_can_reopen_route(
         tmp_path, capsys, mode):
     path = tmp_path / 'safety.sqlite3'
@@ -161,7 +165,7 @@ async def test_canonical_pause_stops_locally_then_trusted_recovery_can_reopen_ro
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['proxy_required', 'direct_degraded'])
+@pytest.mark.parametrize('mode', ['proxy_required', 'direct_degraded', 'legacy_direct'])
 @pytest.mark.parametrize('fault,expected', [('auth', 'PROXY_AUTH_FAILED'),
     ('refused', 'PROXY_CONNECTION_REFUSED'), ('connection', 'PROXY_TRANSPORT_FAILED')])
 async def test_classified_transport_fault_persists_only_for_affected_resource_or_direct_exit_generation(
@@ -189,7 +193,7 @@ async def test_classified_transport_fault_persists_only_for_affected_resource_or
         with pytest.raises(route.CollectionRouteError, match=expected):
             reopened.check_stop()
         neighbors = [('b', 'q', '203.0.113.11', 1)]
-        if mode == 'direct_degraded':
+        if mode in {'direct_degraded', 'legacy_direct'}:
             neighbors.append(('c', 'r', '203.0.113.10', 2))
         for account, proxy, ip, generation in neighbors:
             independent, independent_context = managed_session(tmp_path, account=account,

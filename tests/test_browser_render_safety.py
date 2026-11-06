@@ -13,8 +13,7 @@ from tests.test_bound_proxy_safety_regressions import managed_session, automatic
 
 @pytest.mark.asyncio
 async def test_login_bootstrap_preserves_login_v2_cache_and_cdp_path(tmp_path):
-    session,context=managed_session(tmp_path)
-    session._login_bootstrap=True
+    session,context=managed_session(tmp_path,login_bootstrap=True)
     context_route_calls=0
     original_route=context.route
     async def tracked_route(pattern,callback):

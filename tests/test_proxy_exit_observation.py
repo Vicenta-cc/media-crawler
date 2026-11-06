@@ -2,7 +2,8 @@ import asyncio
 import json
 import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -169,6 +170,125 @@ def test_atomic_shared_budget_limits_and_mismatch(tmp_path):
     assert budget.snapshot()['used']==8
     with pytest.raises(CollectionRouteError):
         SharedProbeBudget(path,'trial',max_calls=10)
+
+
+def _shared_tick(path):
+    budget = SharedProbeBudget(path, 'execution', max_calls=8, window_seconds=3600)
+    try:
+        return budget.reserve('tick')
+    except CollectionRouteError as error:
+        return error.code
+
+
+def test_rolling_budget_is_atomic_across_processes_and_reopen(tmp_path):
+    path = tmp_path / 'budget.sqlite'
+    budget = SharedProbeBudget(path, 'execution', max_calls=8, window_seconds=3600)
+    assert budget.reserve('open') == 2
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_shared_tick, [path] * 12))
+    assert results.count(1) == 2
+    assert results.count('PROBE_BUDGET_EXHAUSTED') == 10
+    assert budget.snapshot()['used'] == 8
+    with pytest.raises(CollectionRouteError):
+        SharedProbeBudget(path, 'execution', max_calls=8, window_seconds=60)
+
+
+@pytest.mark.parametrize('category,limit', [('tick', 24), ('open', 10), ('boundary', 12)])
+def test_rolling_probe_category_burst_cutoff_and_exact_window_recovery(tmp_path, monkeypatch, category, limit):
+    clock = [1000.0]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    path = tmp_path / 'budget.sqlite'
+    budget = SharedProbeBudget(path, 'execution', window_seconds=3600)
+    assert budget.reserve('open') == 2
+    for _ in range(limit):
+        assert budget.reserve(category) == 1
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        budget.reserve(category)
+    clock[0] += 3599
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        SharedProbeBudget(path, 'execution', window_seconds=3600).reserve(category)
+    clock[0] += 1
+    assert budget.reserve(category) == 1
+
+
+def test_old_cumulative_probe_debt_expires_once_without_resetting_baseline(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    path = tmp_path / 'gate.sqlite'
+    legacy = SharedProbeBudget(path, 'execution', max_calls=4)
+    legacy.reserve('open')
+    snap = snapshot(tmp_path)
+    legacy.confirm_baseline(snap, '203.0.113.1')
+    budget = SharedProbeBudget(path, 'execution', max_calls=4, window_seconds=60)
+    for second in [1000, 1059]:
+        clock[0] = second
+        with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+            budget.reserve('tick')
+    clock[0] = 1060
+    assert budget.reserve('tick') == 1
+    with pytest.raises(CollectionRouteError, match='PROXY_EXIT_CHANGED'):
+        budget.confirm_baseline(snap, '203.0.113.2')
+    assert budget.snapshot()['used'] == 6
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        legacy.reserve('tick')
+
+
+def _probe_budget_session(tmp_path, *, max_calls=96, ttl=300, **options):
+    from tools.collection_route import route_ack, snapshot_digest
+    now = time.time()
+    snap = replace(snapshot(tmp_path, exit_ip='203.0.113.1'), expires_at=now+86400,
+        operation_id='operation', owner_id='owner', lease_id='lease', lease_version=1,
+        context_id='ctx', exit_generation=1, login_bootstrap=options.pop('login_snapshot', False),
+        recovery_claim=options.pop('recovery_claim', ''))
+    snap = replace(snap, snapshot_digest=snapshot_digest(snap))
+    initial = route_ack(snap, owner_id='owner', lease_version=1, now=now)
+    def renew(previous):
+        return dict(previous, lease_version=previous['lease_version']+1, expires_at=time.time()+300, ttl=300)
+    return BoundProxySession(snap, authority_owner=True, ack=initial, lease_renewer=renew,
+        echo_url='https://echo.invalid/ip', budget_id='execution', ttl=ttl, max_calls=max_calls,
+        http_client_factory=lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={'ip': '203.0.113.1'}))),
+        policy=dict(min_interval=0,per_minute=100,max_concurrency=1,media_interval=0,cooldown_seconds=1),
+        **options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ttl,max_calls', [(300, 96), (300, 4), (60, 8)])
+async def test_healthy_session_keeps_probing_for_hours_with_bounded_history(tmp_path, monkeypatch, ttl, max_calls):
+    clock = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    session = _probe_budget_session(tmp_path, max_calls=max_calls, ttl=ttl)
+    interval = min(ttl, 275)
+    context = FakeContext()
+    try:
+        await session.open_context(context)
+        for _ in range(150):
+            clock[0] += session._next_probe_delay()
+            await session._probe('tick')
+        assert clock[0] - session.snapshot.observed_exit_at >= 2*3600
+        assert session.budget.window_seconds <= min(3600, 0.9 * interval * max(1, (max_calls-4)//2))
+        assert session.budget.snapshot()['ticks'] == 150
+        assert session._lease_ack['lease_version'] > 5
+        with sqlite3.connect(session.budget.db_path) as db:
+            history, = db.execute('SELECT history FROM collection_probe_windows').fetchone()
+            assert len(json.loads(history)) <= max_calls//2 + 2
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize('options', [
+    {'trial_id':'trial'}, {'maintenance_only':True}, {'login_snapshot':True}, {'recovery_claim':'recovery'},
+    {'trial_id':'trial', 'login_bootstrap':True}
+])
+def test_protected_modes_keep_lifetime_cap_across_time_and_reopen(tmp_path, monkeypatch, options):
+    clock = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    session = _probe_budget_session(tmp_path, max_calls=4, **options)
+    assert session.budget.window_seconds is None
+    session.budget.reserve('open')
+    clock[0] += 4*3600
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        _probe_budget_session(tmp_path, max_calls=4, **options).budget.reserve('tick')
 
 
 @pytest.mark.asyncio

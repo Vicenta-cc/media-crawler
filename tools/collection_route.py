@@ -188,7 +188,7 @@ class BoundRoute:
     def require_not_expired(self, now=None, *, allow_unknown=False):
         now = _timestamp(time.time() if now is None else now, nullable=False)
         if self.expires_at is None:
-            if not allow_unknown:
+            if not allow_unknown and not self.managed_direct:
                 raise CollectionRouteError("PROXY_UNAVAILABLE")
         elif now >= self.expires_at:
             raise CollectionRouteError("PROXY_UNAVAILABLE")
@@ -196,6 +196,10 @@ class BoundRoute:
     @property
     def managed(self):
         return bool(self.operation_id)
+
+    @property
+    def managed_direct(self):
+        return self.managed and self.route_mode in {'legacy_direct', 'direct_degraded'}
 
     def require_managed_ack(self, ack=None, *, now=None, lease_version=None):
         """Validate the redacted App ACK before managed business traffic."""
@@ -211,13 +215,15 @@ class BoundRoute:
                 or ack.get('context_id') != self.context_id):
             raise CollectionRouteError('PROXY_REVISION_MISMATCH')
         expires = ack.get('expires_at')
-        if (type(expires) not in (int, float) or self.expires_at is None
-                or not math.isfinite(expires) or not 0 < float(expires) <= float(self.expires_at)):
+        if (type(expires) not in (int, float) or not math.isfinite(expires) or expires <= 0
+                or self.expires_at is not None and expires > self.expires_at):
             raise CollectionRouteError('PROXY_REVISION_MISMATCH')
         if (type(ack.get('ttl')) not in (int, float) or not math.isfinite(ack['ttl'])
                 or not 0 < ack['ttl'] <= 300):
             raise CollectionRouteError('PROXY_UNAVAILABLE')
         now = time.time() if now is None else now
+        if expires > now + ack['ttl']:
+            raise CollectionRouteError('PROXY_REVISION_MISMATCH')
         if expires <= now:
             raise CollectionRouteError('PROXY_UNAVAILABLE')
         self.require_not_expired(now)
@@ -286,8 +292,6 @@ def validate_route_envelope(envelope, *, account_id, platform="dy", profile_key=
         digest = envelope['snapshot_digest']
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             _invalid()
-        if expires_at is None or expires_at <= time.time():
-            raise CollectionRouteError('PROXY_UNAVAILABLE')
     else:
         lease_version = exit_generation = 0
         digest = ''
@@ -325,8 +329,10 @@ def validate_route_envelope(envelope, *, account_id, platform="dy", profile_key=
                       envelope.get('operation_id', ''), envelope.get('lease_id', ''),
                       lease_version, envelope.get('owner_id', ''), exit_generation,
                       digest, envelope.get('context_id', ''), safety_db, envelope.get('recovery_claim', ''), envelope.get('login_bootstrap', False))
-    if managed and snapshot_digest(snapshot) != digest:
-        raise CollectionRouteError('PROXY_REVISION_MISMATCH')
+    if managed:
+        snapshot.require_not_expired()
+        if snapshot_digest(snapshot) != digest:
+            raise CollectionRouteError('PROXY_REVISION_MISMATCH')
     return snapshot
 
 
@@ -361,13 +367,13 @@ def route_ack(snapshot, *, owner_id, lease_version, context_id=None, now=None, t
     snapshot.require_not_expired(now)
     if context_id is not None and context_id != snapshot.context_id:
         raise CollectionRouteError('PROXY_REVISION_MISMATCH')
-    remaining = snapshot.expires_at - now
-    if type(ttl) not in (int, float) or not math.isfinite(ttl) or not 0 < ttl <= remaining:
+    if (type(ttl) not in (int, float) or not math.isfinite(ttl) or not 0 < ttl <= 300
+            or snapshot.expires_at is not None and now + ttl > snapshot.expires_at):
         raise CollectionRouteError('PROXY_UNAVAILABLE')
     return {'operation_id': snapshot.operation_id, 'lease_id': snapshot.lease_id,
             'owner_id': snapshot.owner_id, 'lease_version': snapshot.lease_version,
             'snapshot_digest': snapshot.snapshot_digest, 'context_id': snapshot.context_id,
-            'expires_at': snapshot.expires_at, 'ttl': float(ttl)}
+            'expires_at': now + ttl, 'ttl': float(ttl)}
 
 
 def serialize_route(snapshot):
