@@ -328,6 +328,36 @@ def validate_safety_connection(c, safety_fence, now):
         raise RuntimeError('ACCOUNT_CHALLENGE')
 
 
+@contextmanager
+def reservation_transaction(connection, safety_fence):
+    """Own one reservation transaction, including rollback on a busy commit."""
+    step = 'attach'
+    try:
+        if safety_fence:
+            connection.execute('ATTACH DATABASE ? AS safety', (safety_fence['db_path'],))
+        step = 'begin'
+        connection.execute('BEGIN IMMEDIATE')
+        step = 'body'
+        yield connection
+        step = 'commit'
+        connection.commit()
+    except sqlite3.Error as exc:
+        exc.reservation_step = step
+        # Only certify a failing commit if SQLite still has the uncommitted
+        # transaction. An unexpected commit outcome must never authorize replay.
+        known_outcome = step != 'commit' or connection.in_transaction
+        try:
+            connection.rollback()
+        except sqlite3.Error as rollback_error:
+            rollback_error.reservation_step = 'rollback'
+            raise
+        exc.reservation_rolled_back = known_outcome and not connection.in_transaction
+        raise
+    finally:
+        # Closing our private connection also rolls back non-SQLite exceptions.
+        connection.close()
+
+
 def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitter_options=None, safety_fence=None, authority=None):
     from tools.authority_ledger import deny_worker_database
     deny_worker_database()
@@ -338,10 +368,7 @@ def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitte
         raise ValueError('invalid reservation time or lease')
     pending = []
     target, reason = now, 'ready'
-    with sqlite3.connect(db_path, timeout=.2) as c:
-        if safety_fence:
-            c.execute('ATTACH DATABASE ? AS safety', (safety_fence['db_path'],))
-        c.execute('BEGIN IMMEDIATE')
+    with reservation_transaction(sqlite3.connect(db_path, timeout=.2), safety_fence) as c:
         if authority:
             from tools.authority_ledger import lookup, record
             previous = lookup(c, authority)

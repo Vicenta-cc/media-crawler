@@ -721,10 +721,8 @@ class BoundProxySession:
         now = time.time()
         fence = self._safety_fence()
         key = self.snapshot.observed_exit_ip
-        with self.budget._connect() as db:
-            if fence:
-                db.execute('ATTACH DATABASE ? AS safety', (fence['db_path'],))
-            db.execute('BEGIN IMMEDIATE')
+        from tools.persistent_request_gate import reservation_transaction
+        with reservation_transaction(self.budget._connect(), fence) as db:
             if fence:
                 row = db.execute('SELECT generation,observed_at,paused_until,pause_reason FROM safety.crawler_shared_exits WHERE exit_key=?', (key,)).fetchone()
                 admission = db.execute('SELECT account_id,exit_key,generation,state FROM safety.crawler_route_admissions WHERE operation_id=?', (self.snapshot.operation_id,)).fetchone()
