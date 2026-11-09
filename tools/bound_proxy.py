@@ -1,5 +1,9 @@
 """Fixed collection route, isolated exit probes and shared echo limits."""
 import asyncio
+import errno
+import logging
+import socket
+import ssl
 import fcntl
 import hashlib
 import stat
@@ -34,7 +38,6 @@ def transport_error_code(error, *, managed=False):
     if isinstance(error, httpx.ProxyError) and '407' in str(error):
         return 'PROXY_AUTH_FAILED'
     if managed and isinstance(error, httpx.ConnectError):
-        import errno
         cause = error
         for _ in range(8):
             if getattr(cause, 'errno', None) == errno.ECONNREFUSED:
@@ -44,6 +47,25 @@ def transport_error_code(error, *, managed=False):
                 break
         return 'PROXY_TRANSPORT_FAILED'
     return 'PROXY_UNAVAILABLE'
+
+
+def _probe_transport_cause(error):
+    # HTTPX wraps the underlying network exception. Do not log messages or request data.
+    for _ in range(8):
+        if isinstance(error, socket.gaierror):
+            return "dns", error.errno
+        if isinstance(error, ssl.SSLError):
+            return "tls", None
+        if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+            return "timeout", getattr(error, "errno", None)
+        if isinstance(error, ConnectionError):
+            return "connection", error.errno
+        if isinstance(error, OSError) and error.errno in errno.errorcode:
+            return "os", error.errno
+        error = error.__cause__ or error.__context__
+        if error is None:
+            break
+    return "unknown", None
 
 
 def fixed_echo_url(value):
@@ -860,7 +882,13 @@ class BoundProxySession:
         except CollectionRouteError:
             raise
         except httpx.HTTPError as exc:
-            raise CollectionRouteError(transport_error_code(exc, managed=self.snapshot.managed)) from None
+            code = transport_error_code(exc, managed=self.snapshot.managed)
+            cause, number = _probe_transport_cause(exc)
+            logging.getLogger(__name__).warning(
+                "EXIT_PROBE_HTTP_FAILURE code=%s cause=%s errno=%s",
+                code, cause, number if type(number) is int and -4095 <= number <= 4095 else "unknown",
+            )
+            raise CollectionRouteError(code) from None
         except Exception:
             raise CollectionRouteError('PROXY_UNAVAILABLE') from None
 

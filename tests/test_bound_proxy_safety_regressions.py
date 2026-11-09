@@ -2,6 +2,8 @@
 from dataclasses import replace
 import errno
 import json
+import socket
+import ssl
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -204,3 +206,27 @@ async def test_classified_transport_fault_persists_only_for_affected_resource_or
     finally:
         for value in sessions:
             await value.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "cause", "code", "category", "number"), [
+    (httpx.ConnectError, socket.gaierror(socket.EAI_AGAIN, "sensitive"), "PROXY_TRANSPORT_FAILED", "dns", socket.EAI_AGAIN),
+    (httpx.ConnectError, ssl.SSLError("sensitive"), "PROXY_TRANSPORT_FAILED", "tls", "unknown"),
+    (httpx.ConnectError, ConnectionRefusedError(errno.ECONNREFUSED, "sensitive"), "PROXY_CONNECTION_REFUSED", "connection", errno.ECONNREFUSED),
+    (httpx.ConnectTimeout, None, "PROXY_UNAVAILABLE", "timeout", "unknown"),
+    (httpx.ConnectError, None, "PROXY_TRANSPORT_FAILED", "unknown", "unknown"),
+])
+async def test_exit_http_error_logs_only_bounded_diagnostics(tmp_path, caplog, error, cause, code, category, number):
+    value, _ = managed_session(tmp_path, mode="legacy_direct")
+
+    def fail(request):
+        raise error("sensitive", request=request) from cause
+
+    value._http_client_factory = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(fail))
+    try:
+        with pytest.raises(route.CollectionRouteError) as caught:
+            await value._http_sample()
+        assert caught.value.code == code
+        assert caplog.messages == [f"EXIT_PROBE_HTTP_FAILURE code={code} cause={category} errno={number}"]
+    finally:
+        await value.close()
