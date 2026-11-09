@@ -360,3 +360,37 @@ async def test_creator_invalid_page_is_failure():
     client.get_user_aweme_posts = AsyncMock(return_value={"has_more": False})
     with pytest.raises(DataFetchError, match="invalid_creator_page"):
         await client.get_all_user_aweme_posts("creator")
+
+
+@pytest.mark.asyncio
+async def test_creator_checkpoints_only_whole_pages_after_callback(monkeypatch, capsys):
+    monkeypatch.setattr(config, "STREAM_ITEMS", True)
+    monkeypatch.setattr(config, "DY_CREATOR_RESUME_CURSOR", "saved")
+    monkeypatch.setattr(config, "CRAWLER_MAX_NOTES_COUNT", 2)
+    client = DouYinClient.__new__(DouYinClient)
+    client.get_user_aweme_posts = AsyncMock(side_effect=[
+        {"has_more": 1, "max_cursor": "next", "aweme_list": [{"aweme_id": "8"}]},
+        {"has_more": 0, "aweme_list": [{"aweme_id": "9"}, {"aweme_id": "10"}]},
+    ])
+    delivered = []
+    async def collect(items):
+        delivered.extend(item["aweme_id"] for item in items)
+    await client.get_all_user_aweme_posts("creator", collect)
+    assert delivered == ["8", "9"]
+    assert [call.args[1] for call in client.get_user_aweme_posts.await_args_list] == ["saved", "next"]
+    events = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().out.splitlines()]
+    assert events == [{"cursor": "saved", "next": "next", "ids": ["8"], "exhausted": False}]
+
+    # A page with no more posts may have no items and should still be recorded.
+    client.get_user_aweme_posts = AsyncMock(return_value={"has_more": 0, "aweme_list": []})
+    await client.get_all_user_aweme_posts("creator", collect)
+    assert json.loads(capsys.readouterr().out.split(" ", 1)[1]) == {
+        "cursor": "saved", "next": "", "ids": [], "exhausted": True,
+    }
+
+    client.get_user_aweme_posts = AsyncMock(return_value={
+        "has_more": 1, "max_cursor": "next", "aweme_list": [{"aweme_id": "8"}],
+    })
+    with pytest.raises(RuntimeError, match="media incomplete"):
+        await client.get_all_user_aweme_posts("creator", AsyncMock(side_effect=RuntimeError("media incomplete")))
+    assert not capsys.readouterr().out

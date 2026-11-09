@@ -30,6 +30,7 @@ DY_SEARCH_PAGE_SIZE = 15
 DY_SEARCH_MAX_PAGES = 1000
 DY_SEARCH_MAX_NO_PROGRESS_PAGES = 3
 DY_SKIP_AWEME_IDS_FILE = ""
+DY_CREATOR_RESUME_CURSOR = None  # Set by the managed, single-creator streaming launcher.
 DY_REUSABLE_CONTENT_DB = ""
 DY_FETCH_AUTHOR_PROFILE = False  # search mode: enrich each stored item's author from the user profile API (follower_count, signature, verification)
 # 打开抖音首页遇到瞬时网络错误（如 net::ERR_NETWORK_CHANGED）时的重试次数与退避秒数（第 n 次重试等 n×退避秒）

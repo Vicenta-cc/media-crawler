@@ -703,7 +703,8 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 raise DataFetchError("COLLECTION_INCOMPLETE: unreadable_creator_resume_ids") from None
         seen_ids = set()
         seen_cursors = set()
-        cursor = ''
+        managed = config.DY_CREATOR_RESUME_CURSOR is not None and config.STREAM_ITEMS
+        cursor = (config.DY_CREATOR_RESUME_CURSOR or '') if managed else ''
         no_progress = 0
         page_limit = max(1, int(config.DY_CREATOR_MAX_PAGES))
         for _ in range(page_limit):
@@ -722,15 +723,25 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                 seen_ids.add(content_id)
                 if content_id not in completed_ids:
                     unique.append(item)
-            unique = unique[:config.CRAWLER_MAX_NOTES_COUNT - len(result)]
+            remaining = config.CRAWLER_MAX_NOTES_COUNT - len(result)
+            whole_page = len(unique) <= remaining
+            unique = unique[:remaining]
             if unique and callback:
                 await callback(unique)
             result.extend(unique)
-            if not page.get('has_more') or len(result) >= config.CRAWLER_MAX_NOTES_COUNT:
+            has_more = bool(page.get('has_more'))
+            next_cursor = page.get('max_cursor')
+            if managed and whole_page and (not has_more or (next_cursor is not None and str(next_cursor) not in seen_cursors)):
+                # This receipt follows the completed per-post writes. The parent
+                # only advances once these same IDs are durable task members.
+                print('CREATOR_PAGE_DELIVERED ' + json.dumps({
+                    'cursor': str(cursor), 'next': str(next_cursor) if has_more else '',
+                    'ids': [str(item['aweme_id']) for item in unique], 'exhausted': not has_more,
+                }), flush=True)
+            if not has_more or len(result) >= config.CRAWLER_MAX_NOTES_COUNT:
                 return result
             # A page of previously completed posts can still advance the listing.
             no_progress = 0 if len(seen_ids) > previous_seen_count else no_progress + 1
-            next_cursor = page.get('max_cursor')
             if next_cursor is None or str(next_cursor) in seen_cursors or no_progress >= config.DY_CREATOR_MAX_NO_PROGRESS_PAGES:
                 raise DataFetchError('COLLECTION_INCOMPLETE: creator_pagination_stalled')
             cursor = next_cursor

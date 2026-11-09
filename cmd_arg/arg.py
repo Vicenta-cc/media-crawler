@@ -291,6 +291,7 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
                 show_default=True,
             ),
         ] = "",
+        dy_creator_resume_cursor: Annotated[Optional[str], typer.Option("--dy_creator_resume_cursor", help="Last committed creator listing cursor")] = None,
         reusable_content_db: Annotated[
             str,
             typer.Option(
@@ -512,6 +513,7 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         config.DY_SKIP_PROFILE_VERIFY_REGEX = dy_skip_profile_verify_regex
         config.STREAM_ITEMS = stream_items_value
         config.DY_SKIP_AWEME_IDS_FILE = skip_aweme_ids_file
+        config.DY_CREATOR_RESUME_CURSOR = dy_creator_resume_cursor
         config.DY_REUSABLE_CONTENT_DB = reusable_content_db
         config.XHS_REUSABLE_CONTENT_DB = reusable_content_db
         config.CURRENT_TASK_ID = current_task_id
