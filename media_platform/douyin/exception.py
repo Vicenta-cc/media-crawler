@@ -25,6 +25,10 @@ class DataFetchError(RequestError):
     """something error when fetch"""
 
 
+class EmptyCreatorProfileError(DataFetchError):
+    """The profile GET returned HTTP 200 with an empty JSON response body."""
+
+
 class IPBlockError(RequestError):
     """fetch so fast that the server block us ip"""
 

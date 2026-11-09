@@ -59,7 +59,7 @@ from tools.collection_status import (
 from var import crawler_type_var, source_keyword_var
 
 from .client import DouYinClient
-from .exception import BrowserInitializationError, DataFetchError, MediaDownloadError, PlatformRateLimitedError
+from .exception import BrowserInitializationError, DataFetchError, EmptyCreatorProfileError, MediaDownloadError, PlatformRateLimitedError
 from .field import PublishTimeType, SearchSortType
 from .help import parse_video_info_from_url, parse_creator_info_from_url
 from .pacing import jittered_sleep, record_content_ok, record_silent_risk, set_single_detail_target
@@ -828,6 +828,22 @@ class DouYinCrawler(AbstractCrawler):
                 self._record_risk_halt(e)
                 raise
 
+    async def _get_creator_profile(self, user_id: str) -> Dict:
+        try:
+            return await self.dy_client.get_user_info(user_id)
+        except EmptyCreatorProfileError:
+            route = self._bound_proxy_session
+            if route is None or not route.snapshot.managed:
+                raise
+
+        utils.logger.warning("主页资料返回 0 字节，等待 10 秒后使用同一账号和出口重试一次")
+        await asyncio.sleep(10)
+        await route.check_stop_async()
+        try:
+            return await self.dy_client.get_user_info(user_id)
+        except EmptyCreatorProfileError as exc:
+            raise DataFetchError(f"主页资料连续两次返回 0 字节，采集已停止。{exc}") from None
+
     async def get_creators_and_videos(self) -> None:
         """
         Get the information and videos of the specified creator from URLs or IDs
@@ -844,7 +860,7 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.error(f"[DouYinCrawler.get_creators_and_videos] Failed to parse creator URL: {e}")
                 continue
 
-            creator_info: Dict = await self.dy_client.get_user_info(user_id)
+            creator_info: Dict = await self._get_creator_profile(user_id)
             if creator_info:
                 await douyin_store.save_creator(user_id, creator=creator_info)
 

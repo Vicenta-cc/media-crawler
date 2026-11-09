@@ -126,3 +126,76 @@ async def test_unreadable_profile_stops_once_with_redacted_metadata(body, conten
         "endpoint": "creator_profile", "http_status": 200, "platform_status": None,
         "reason": reason, "body_bytes": len(body), "content_type": reported_type,
     }
+
+
+@pytest.fixture
+def creator_task(monkeypatch):
+    from types import SimpleNamespace
+    from media_platform.douyin import core
+
+    crawler = core.DouYinCrawler()
+    crawler.dy_client = client()
+    crawler._bound_proxy_session = SimpleNamespace(
+        snapshot=SimpleNamespace(managed=True), check_stop_async=AsyncMock(),
+    )
+    crawler.fetch_creator_video_detail = AsyncMock()
+    monkeypatch.setattr(config, "DY_CREATOR_ID_LIST", ["https://www.douyin.com/user/MS4wLjABtest"])
+    monkeypatch.setattr(config, "STREAM_ITEMS", True)
+    monkeypatch.setattr(core.douyin_store, "save_creator", AsyncMock())
+    monkeypatch.setattr(core.asyncio, "sleep", AsyncMock())
+    return crawler
+
+
+def empty_profile():
+    return httpx.Response(200, headers={"Content-Type": "application/json; charset=utf-8"})
+
+
+@pytest.mark.asyncio
+async def test_creator_task_recovers_and_reads_posts(creator_task):
+    task = creator_task
+    profile = {"status_code": 0, "user": {"sec_uid": "MS4wLjABtest"}}
+    posts = [{"aweme_id": "1"}]
+    task.dy_client._send = AsyncMock(side_effect=[
+        empty_profile(), httpx.Response(200, json=profile),
+        httpx.Response(200, json={"status_code": 0, "aweme_list": posts, "has_more": 0}),
+    ])
+    await task.get_creators_and_videos()
+    urls = [call.args[1] for call in task.dy_client._send.await_args_list]
+    assert len(urls) == 3 and urls[0] == urls[1] and urls[2].endswith("/aweme/post/")
+    task._bound_proxy_session.check_stop_async.assert_awaited_once()
+    task.fetch_creator_video_detail.assert_awaited_once_with(posts)
+
+
+@pytest.mark.asyncio
+async def test_creator_task_stops_on_two_empty_responses(creator_task):
+    creator_task.dy_client._send = AsyncMock(return_value=empty_profile())
+    with pytest.raises(DataFetchError, match="主页资料连续两次返回 0 字节"):
+        await creator_task.get_creators_and_videos()
+    assert creator_task.dy_client._send.await_count == 2
+    creator_task.fetch_creator_video_detail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_retry_wait_prevents_second_request(creator_task):
+    creator_task.dy_client._send = AsyncMock(return_value=empty_profile())
+    creator_task._bound_proxy_session.check_stop_async.side_effect = RuntimeError("stopped")
+    with pytest.raises(RuntimeError, match="stopped"):
+        await creator_task.get_creators_and_videos()
+    creator_task.dy_client._send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(401), httpx.Response(403),
+    httpx.Response(200, json={"need_verify": True}),
+    httpx.Response(200, headers={"Content-Type": "application/json", "Retry-After": "60"}),
+    httpx.Response(200, text="<html></html>"),
+    httpx.Response(200, headers={"Content-Type": "application/json"}, content=b"bad-json"),
+    module.PlatformRateLimitedError("PLATFORM_RATE_LIMITED"),
+])
+async def test_creator_task_does_not_retry_other_failures(creator_task, response):
+    creator_task.dy_client._send = AsyncMock(side_effect=[response])
+    with pytest.raises(DataFetchError):
+        await creator_task.get_creators_and_videos()
+    creator_task.dy_client._send.assert_awaited_once()
+    creator_task.fetch_creator_video_detail.assert_not_awaited()
