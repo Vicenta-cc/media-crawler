@@ -22,6 +22,7 @@
 # @Time    : 2024/1/14 18:46
 # @Desc    :
 from typing import List
+from urllib.parse import urlsplit
 
 import config
 from var import source_keyword_var
@@ -91,9 +92,24 @@ def _extract_comment_image_list(comment_item: Dict) -> List[str]:
         return []
 
     for image in image_list:
-        image_url_list = image.get("origin_url", {}).get("url_list", [])
-        if image_url_list and len(image_url_list) > 1:
-            images_res.append(image_url_list[1])
+        if not isinstance(image, dict):
+            continue
+        origin = image.get("origin_url") or {}
+        urls = origin.get("url_list") if isinstance(origin, dict) else None
+        if not isinstance(urls, list):
+            continue
+        # Preserve the preferred second CDN URL while accepting a single usable URL.
+        for url in urls[1:2] + urls[:1] + urls[2:]:
+            if not isinstance(url, str):
+                continue
+            url = url.strip()
+            try:
+                parsed = urlsplit(url)
+                if parsed.scheme in {"https", "http"} and parsed.hostname:
+                    images_res.append(url)
+                    break
+            except ValueError:
+                continue
 
     return images_res
 
