@@ -198,6 +198,47 @@ async def test_creator_pagination_counts_unique_ids_and_keeps_final_page():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_creator_resume_fetches_only_three_missing_posts(monkeypatch, tmp_path, stream):
+    skip_file = tmp_path / "skip-ids.txt"
+    skip_file.write_text("\n".join(str(n) for n in range(1, 8)), encoding="utf-8")
+    monkeypatch.setattr(config, "DY_SKIP_AWEME_IDS_FILE", str(skip_file))
+    monkeypatch.setattr(config, "DY_CREATOR_MAX_NO_PROGRESS_PAGES", 1)
+    monkeypatch.setattr(config, "DY_CREATOR_ID_LIST", ["https://www.douyin.com/user/MS4wLjABtest"])
+    monkeypatch.setattr(config, "STREAM_ITEMS", stream)
+    value = crawler()
+    value._get_creator_profile = AsyncMock(return_value={})
+    pages = [(1, [7, 1, 2]), (2, [7, 3, 4]), (3, [8, 6, 5, 8]), (4, [7, 9, 10, 11])]
+    value.dy_client.get_user_aweme_posts = AsyncMock(side_effect=[
+        {"has_more": True, "max_cursor": cursor, "aweme_list": [{"aweme_id": str(i)} for i in ids]}
+        for cursor, ids in pages
+    ])
+    value.get_aweme_detail = AsyncMock(side_effect=lambda aweme_id, semaphore: {"aweme_id": aweme_id})
+    value.get_aweme_media = AsyncMock()
+    sink = AsyncMock()
+    monkeypatch.setattr(store, "update_douyin_aweme", sink)
+
+    await value.get_creators_and_videos()
+
+    expected = ["8", "9", "10"]
+    assert [call.args[1] for call in value.dy_client.get_user_aweme_posts.await_args_list] == ["", 1, 2, 3]
+    assert [call.args[0] for call in value.get_aweme_detail.await_args_list] == expected
+    assert [call.kwargs["aweme_item"]["aweme_id"] for call in value.get_aweme_media.await_args_list] == expected
+    assert [item for call in value.batch_get_note_comments.await_args_list for item in call.args[0]] == expected
+    assert [call.kwargs["aweme_item"]["aweme_id"] for call in sink.await_args_list] == expected
+
+
+@pytest.mark.asyncio
+async def test_creator_unreadable_resume_ids_stops_before_listing(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DY_SKIP_AWEME_IDS_FILE", str(tmp_path / "missing"))
+    client = DouYinClient.__new__(DouYinClient)
+    client.get_user_aweme_posts = AsyncMock()
+    with pytest.raises(DataFetchError, match="unreadable_creator_resume_ids"):
+        await client.get_all_user_aweme_posts("creator")
+    client.get_user_aweme_posts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pages",
     [

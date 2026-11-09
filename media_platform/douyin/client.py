@@ -692,6 +692,15 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
 
     async def get_all_user_aweme_posts(self, sec_user_id: str, callback: Optional[Callable] = None):
         result = []
+        completed_ids = set()
+        if config.DY_SKIP_AWEME_IDS_FILE:
+            # The managed launcher stages a task-scoped newline-delimited list.
+            # An unreadable checkpoint must not silently replay completed posts.
+            try:
+                with Path(config.DY_SKIP_AWEME_IDS_FILE).open(encoding="utf-8") as f:
+                    completed_ids = {line.strip() for line in f if line.strip()}
+            except (OSError, UnicodeError):
+                raise DataFetchError("COLLECTION_INCOMPLETE: unreadable_creator_resume_ids") from None
         seen_ids = set()
         seen_cursors = set()
         cursor = ''
@@ -705,19 +714,22 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             if not isinstance(page, dict) or 'has_more' not in page or 'aweme_list' not in page or not isinstance(page['aweme_list'], (list, type(None))):
                 raise DataFetchError('COLLECTION_INCOMPLETE: invalid_creator_page')
             unique = []
+            previous_seen_count = len(seen_ids)
             for item in page.get('aweme_list') or []:
                 content_id = str(item.get('aweme_id') or '')
                 if not content_id or content_id in seen_ids:
                     continue
                 seen_ids.add(content_id)
-                unique.append(item)
+                if content_id not in completed_ids:
+                    unique.append(item)
             unique = unique[:config.CRAWLER_MAX_NOTES_COUNT - len(result)]
             if unique and callback:
                 await callback(unique)
             result.extend(unique)
             if not page.get('has_more') or len(result) >= config.CRAWLER_MAX_NOTES_COUNT:
                 return result
-            no_progress = 0 if unique else no_progress + 1
+            # A page of previously completed posts can still advance the listing.
+            no_progress = 0 if len(seen_ids) > previous_seen_count else no_progress + 1
             next_cursor = page.get('max_cursor')
             if next_cursor is None or str(next_cursor) in seen_cursors or no_progress >= config.DY_CREATOR_MAX_NO_PROGRESS_PAGES:
                 raise DataFetchError('COLLECTION_INCOMPLETE: creator_pagination_stalled')
