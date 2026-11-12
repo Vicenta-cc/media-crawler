@@ -254,11 +254,10 @@ def _probe_budget_session(tmp_path, *, max_calls=96, ttl=300, **options):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('ttl,max_calls', [(300, 96), (300, 4), (60, 8)])
-async def test_healthy_session_keeps_probing_for_hours_with_bounded_history(tmp_path, monkeypatch, ttl, max_calls):
+async def test_healthy_session_keeps_probing_for_hours_without_growing_history(tmp_path, monkeypatch, ttl, max_calls):
     clock = [time.time()]
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     session = _probe_budget_session(tmp_path, max_calls=max_calls, ttl=ttl)
-    interval = min(ttl, 275)
     context = FakeContext()
     try:
         await session.open_context(context)
@@ -266,14 +265,32 @@ async def test_healthy_session_keeps_probing_for_hours_with_bounded_history(tmp_
             clock[0] += session._next_probe_delay()
             await session._probe('tick')
         assert clock[0] - session.snapshot.observed_exit_at >= 2*3600
-        assert session.budget.window_seconds <= min(3600, 0.9 * interval * max(1, (max_calls-4)//2))
         assert session.budget.snapshot()['ticks'] == 150
         assert session._lease_ack['lease_version'] > 5
         with sqlite3.connect(session.budget.db_path) as db:
-            history, = db.execute('SELECT history FROM collection_probe_windows').fetchone()
-            assert len(json.loads(history)) <= max_calls//2 + 2
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='collection_probe_windows'").fetchone()
     finally:
         await session.close()
+
+
+def test_ordinary_investigation_reopens_after_existing_category_and_total_exhaustion(tmp_path):
+    session = _probe_budget_session(tmp_path)
+    old = SharedProbeBudget(session.budget.db_path, 'execution', window_seconds=3600)
+    assert old.reserve('open') == 2
+    for _ in range(10):
+        old.reserve('open')
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        old.reserve('open')
+    old.confirm_baseline(session.snapshot, '203.0.113.1')
+    for category in ('open', 'tick', 'boundary'):
+        reopened = _probe_budget_session(tmp_path)
+        for _ in range(50):
+            assert reopened.budget.reserve(category) == 1
+    assert reopened.budget.snapshot()['used'] == 324
+    with pytest.raises(CollectionRouteError, match='PROXY_EXIT_CHANGED'):
+        reopened.budget.confirm_baseline(reopened.snapshot, '203.0.113.2')
+    with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+        old.reserve('tick')
 
 
 @pytest.mark.parametrize('options', [

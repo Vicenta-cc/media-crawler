@@ -170,9 +170,10 @@ class SharedProbeBudget:
     """Atomic total/category budget in the same DB across child processes.
 
     One execution/trial ID must be passed unchanged to every participating child.
-    Failed attempts spend reserved budget. No clear/refund operation exists.
+    Failed attempts stay counted. Ordinary investigations use count_only so
+    required checks keep their shared baseline without a per-job quota.
     """
-    def __init__(self, db_path, budget_id, *, max_calls=96, window_seconds=None):
+    def __init__(self, db_path, budget_id, *, max_calls=96, window_seconds=None, count_only=False):
         from tools.authority_ledger import deny_worker_database
         deny_worker_database()
         if not isinstance(budget_id, str) or not budget_id or len(budget_id) > 128 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-' for c in budget_id):
@@ -182,6 +183,9 @@ class SharedProbeBudget:
         if window_seconds is not None and (type(window_seconds) not in (float, int)
                 or not math.isfinite(window_seconds) or not 0 < window_seconds <= 3600):
             _error()
+        if type(count_only) is not bool or (count_only and window_seconds is not None):
+            _error()
+        self.count_only = count_only
         self.db_path, self.budget_id, self.max_calls = str(db_path), budget_id, max_calls
         self.window_seconds = window_seconds
         try:
@@ -235,7 +239,7 @@ class SharedProbeBudget:
     def reserve(self, category, *, use_remaining=False):
         """Reserve before probing; login may reallocate unused lifetime budget."""
         if (not isinstance(category, str) or category not in PROBE_CATEGORY_LIMITS or type(use_remaining) is not bool
-                or (use_remaining and (category != 'open' or self.window_seconds is not None))):
+                or (use_remaining and (category != 'open' or self.window_seconds is not None or self.count_only))):
             _error()
         try:
             with self._connect() as db:
@@ -250,7 +254,8 @@ class SharedProbeBudget:
                 if self.window_seconds is not None:
                     history, usage = self._window_usage(db, totals, now)
                 column, position, limit = PROBE_CATEGORY_LIMITS[category]
-                if usage[0] + 2 * pairs > maximum or (not first and usage[position] >= limit and not use_remaining):
+                if not self.count_only and (usage[0] + 2 * pairs > maximum
+                        or (not first and usage[position] >= limit and not use_remaining)):
                     if history is not None:
                         # Commit any newly observed legacy charges even on refusal.
                         self._save_window(db, history)
@@ -401,15 +406,12 @@ class BoundProxySession:
             from tools.request_authority import RemoteBudget
             self.budget = RemoteBudget(self.authority)
         else:
-            # At defaults the caps cover an hour. Smaller configured budgets
-            # must also allow the first four echo calls and the next heartbeat.
+            # Ordinary investigations record every required exit check across children.
+            # Their length and number of browser contexts are determined by the job.
             ordinary_collection = (snapshot.managed and not effective_trial_id and not maintenance_only
                                    and not login_bootstrap and not snapshot.recovery_claim)
-            tick_limit = PROBE_CATEGORY_LIMITS['tick'][2]
-            heartbeat_slots = min(tick_limit, max(1, (max_calls - 4) // 2))
-            window = min(3600, min(ttl, 275) * 0.9 * heartbeat_slots)
             self.budget = SharedProbeBudget(snapshot.scheduler_db_path, self._budget_identity,
-                max_calls=max_calls, window_seconds=window if ordinary_collection else None)
+                max_calls=max_calls, count_only=ordinary_collection)
         self.stop_checker = stop_checker
         self.verify = verify
         self._http_client_factory = http_client_factory or httpx.AsyncClient
@@ -917,7 +919,7 @@ class BoundProxySession:
             if type(pairs) is not int or pairs not in (1, 2) or (pairs == 2 and category != 'open'):
                 _error('PROXY_UNAVAILABLE')
             for _ in range(pairs):
-                if not self.authority and self.budget.window_seconds is None:
+                if not self.authority and not self.budget.count_only:
                     self.guard.reserve_pair()
                 try:
                     browser_ip = await self._browser_sample()
