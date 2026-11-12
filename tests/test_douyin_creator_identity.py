@@ -151,6 +151,24 @@ def empty_profile():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_response,expected_province", [
+    (httpx.Response(200, json={"user": {"ip_location": "浙江"}}), "浙江"),
+    (empty_profile(), None),
+])
+async def test_search_enrichment_retries_empty_profile_once_before_caching(
+    creator_task, monkeypatch, second_response, expected_province
+):
+    monkeypatch.setattr(config, "DY_FETCH_AUTHOR_PROFILE", True)
+    creator_task.dy_client._send = AsyncMock(side_effect=[empty_profile(), second_response])
+    for _ in range(2):
+        item = {"author": {"sec_uid": "test-author"}}
+        await creator_task._enrich_author_profile(item)
+        assert item["author"].get("ip_location") == expected_province
+    assert creator_task.dy_client._send.await_count == 2
+    creator_task._bound_proxy_session.check_stop_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_creator_task_recovers_and_reads_posts(creator_task):
     task = creator_task
     profile = {"status_code": 0, "user": {"sec_uid": "MS4wLjABtest"}}

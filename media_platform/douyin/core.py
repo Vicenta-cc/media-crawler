@@ -604,9 +604,8 @@ class DouYinCrawler(AbstractCrawler):
 
         Search responses report ``follower_count`` 0 and omit ``signature`` even
         for accounts with millions of followers, so the profile endpoint is the
-        only source for the identity fields downstream triage scores on.  One
-        request per author per run; the shared request scheduler paces the call,
-        so no extra sleep belongs here.
+        only source for the identity fields downstream triage scores on.
+        Cache the result per author after the normal profile fetch and retry.
         """
         if not getattr(config, "DY_FETCH_AUTHOR_PROFILE", False):
             return
@@ -631,7 +630,7 @@ class DouYinCrawler(AbstractCrawler):
         profile = cache.get(sec_uid)
         if profile is None:
             try:
-                res = await self.dy_client.get_user_info(sec_uid)
+                res = await self._get_creator_profile(sec_uid)
             except asyncio.CancelledError:
                 raise
             except PlatformRateLimitedError:
@@ -842,7 +841,7 @@ class DouYinCrawler(AbstractCrawler):
         try:
             return await self.dy_client.get_user_info(user_id)
         except EmptyCreatorProfileError as exc:
-            raise DataFetchError(f"主页资料连续两次返回 0 字节，采集已停止。{exc}") from None
+            raise DataFetchError(f"主页资料连续两次返回 0 字节。{exc}") from None
 
     async def get_creators_and_videos(self) -> None:
         """
