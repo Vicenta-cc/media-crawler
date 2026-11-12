@@ -257,7 +257,7 @@ def _probe_budget_session(tmp_path, *, max_calls=96, ttl=300, **options):
 async def test_healthy_session_keeps_probing_for_hours_without_growing_history(tmp_path, monkeypatch, ttl, max_calls):
     clock = [time.time()]
     monkeypatch.setattr(time, 'time', lambda: clock[0])
-    session = _probe_budget_session(tmp_path, max_calls=max_calls, ttl=ttl)
+    session = _probe_budget_session(tmp_path, max_calls=max_calls, ttl=ttl, investigation_collection=True)
     context = FakeContext()
     try:
         await session.open_context(context)
@@ -274,7 +274,7 @@ async def test_healthy_session_keeps_probing_for_hours_without_growing_history(t
 
 
 def test_ordinary_investigation_reopens_after_existing_category_and_total_exhaustion(tmp_path):
-    session = _probe_budget_session(tmp_path)
+    session = _probe_budget_session(tmp_path, investigation_collection=True)
     old = SharedProbeBudget(session.budget.db_path, 'execution', window_seconds=3600)
     assert old.reserve('open') == 2
     for _ in range(10):
@@ -283,7 +283,7 @@ def test_ordinary_investigation_reopens_after_existing_category_and_total_exhaus
         old.reserve('open')
     old.confirm_baseline(session.snapshot, '203.0.113.1')
     for category in ('open', 'tick', 'boundary'):
-        reopened = _probe_budget_session(tmp_path)
+        reopened = _probe_budget_session(tmp_path, investigation_collection=True)
         for _ in range(50):
             assert reopened.budget.reserve(category) == 1
     assert reopened.budget.snapshot()['used'] == 324
@@ -294,18 +294,18 @@ def test_ordinary_investigation_reopens_after_existing_category_and_total_exhaus
 
 
 @pytest.mark.parametrize('options', [
-    {'trial_id':'trial'}, {'maintenance_only':True}, {'login_snapshot':True}, {'recovery_claim':'recovery'},
+    {'trial_id':'trial'}, {'login_snapshot':True}, {'recovery_claim':'recovery'},
     {'trial_id':'trial', 'login_bootstrap':True}
 ])
 def test_protected_modes_keep_lifetime_cap_across_time_and_reopen(tmp_path, monkeypatch, options):
     clock = [time.time()]
     monkeypatch.setattr(time, 'time', lambda: clock[0])
-    session = _probe_budget_session(tmp_path, max_calls=4, **options)
+    session = _probe_budget_session(tmp_path, max_calls=4, investigation_collection=True, **options)
     assert session.budget.window_seconds is None
     session.budget.reserve('open')
     clock[0] += 4*3600
     with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
-        _probe_budget_session(tmp_path, max_calls=4, **options).budget.reserve('tick')
+        _probe_budget_session(tmp_path, max_calls=4, investigation_collection=True, **options).budget.reserve('tick')
 
 
 @pytest.mark.asyncio
@@ -373,10 +373,19 @@ async def test_production_policy_retains_application_global_env_limits(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_maintenance_probes_stopped_resource_without_authorizing_business(tmp_path):
+@pytest.mark.parametrize('investigation', [False, True])
+async def test_maintenance_probes_stopped_resource_without_authorizing_business(tmp_path, investigation):
     stopped,_,_=session(tmp_path)
     stopped.fail('PROXY_UNAVAILABLE')
-    maintenance,context,_=session(tmp_path,maintenance_only=True)
+    maintenance,context,_=session(tmp_path,maintenance_only=True,investigation_collection=investigation)
+    # Non-managed routes use this same echo-only preflight in real investigations.
+    assert not maintenance.snapshot.managed
+    if investigation:
+        stopped.budget.reserve('open')
+        for _ in range(10):
+            stopped.budget.reserve('open')
+        with pytest.raises(CollectionRouteError, match='PROBE_BUDGET_EXHAUSTED'):
+            stopped.budget.reserve('open')
     try:
         receipt=await maintenance.open_context(context)
         assert receipt.ip=='203.0.113.1'

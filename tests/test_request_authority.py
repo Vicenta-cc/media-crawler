@@ -153,7 +153,7 @@ for line in sys.stdin:
 
 
 class Worker:
-    def __init__(self,snap,cache_options=None,*,trial_id='sharedtrial',**policy):
+    def __init__(self,snap,cache_options=None,*,trial_id='sharedtrial',investigation_collection=False,**policy):
         initial_options = {}
         if snap.managed:
             from tools.collection_route import route_ack
@@ -163,7 +163,7 @@ class Worker:
                 lease_version=snap.lease_version, now=now, ttl=ttl)
         RequestScheduler(snap.scheduler_db_path,min_interval=0,per_minute=policy.get('per_minute',100),media_interval=0)
         self.handle=owner.open_authority(snap,crawler_root=Path.cwd(),session_options=dict(
-            echo_url='https://echo.invalid/ip',budget_id='testbudget',trial_id=trial_id,
+            echo_url='https://echo.invalid/ip',budget_id='testbudget',trial_id=trial_id,investigation_collection=investigation_collection,
             policy=dict(min_interval=0,per_minute=policy.get('per_minute',100),max_concurrency=1,media_interval=0,cooldown_seconds=1),**(cache_options or {}),**initial_options))
         self.proc=subprocess.Popen([sys.executable,'-c',COMMAND_CHILD],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,text=True,env={**os.environ,**self.handle.env},pass_fds=self.handle.pass_fds)
@@ -458,12 +458,15 @@ def test_managed_short_lived_snapshot_owner_ack_uses_one_clock_sample(tmp_path):
         worker.close()
 
 
-@pytest.mark.parametrize('trial_id,allowed', [('', True), ('trial', False)])
-def test_probe_limit_at_managed_authority_depends_on_operation(tmp_path, trial_id, allowed):
+@pytest.mark.parametrize('managed', [False, True])
+@pytest.mark.parametrize('investigation,trial_id,allowed', [(True, '', True), (True, 'trial', False), (False, '', False)])
+def test_probe_limit_at_authority_depends_on_operation(tmp_path, managed, investigation, trial_id, allowed):
     from dataclasses import replace
-    snap = replace(route(tmp_path), operation_id='operation', owner_id='owner',
-        lease_id='lease', lease_version=1, snapshot_digest='a'*64, context_id='context')
-    worker = Worker(snap, trial_id=trial_id)
+    snap = route(tmp_path)
+    if managed:
+        snap = replace(snap, operation_id='operation', owner_id='owner',
+            lease_id='lease', lease_version=1, snapshot_digest='a'*64, context_id='context')
+    worker = Worker(snap, trial_id=trial_id, investigation_collection=investigation)
     try:
         for _ in range(10):
             assert worker.call('probe_reserve', dict(category='open'))['ok']

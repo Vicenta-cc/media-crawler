@@ -360,7 +360,8 @@ class BoundProxySession:
     def __init__(self, snapshot, *, echo_url=None, budget_id=None, stop_checker=None,
                  ttl=None, max_calls=None, verify=True, http_client_factory=None,
                  policy=None, maintenance_only=False, trial_id=None, reuse_existing_policy=False,
-                 account_policy=None, login_bootstrap=False, ack=None, lease_renewer=None, authority_owner=False):
+                 account_policy=None, login_bootstrap=False, ack=None, lease_renewer=None, authority_owner=False,
+                 investigation_collection=False):
         self.snapshot = snapshot
         self.authority = None
         if not authority_owner and (os.getenv('MEDIACRAWLER_DY_BROWSER_ENGINE') == 'camoufox'
@@ -387,7 +388,7 @@ class BoundProxySession:
         if login_bootstrap and not effective_trial_id and not (snapshot.managed and snapshot.login_bootstrap):
             _error()
         self._login_bootstrap = login_bootstrap
-        if type(maintenance_only) is not bool:
+        if type(maintenance_only) is not bool or type(investigation_collection) is not bool:
             _error()
         self.maintenance_only = maintenance_only
         self._maintenance_ip = None
@@ -408,10 +409,14 @@ class BoundProxySession:
         else:
             # Ordinary investigations record every required exit check across children.
             # Their length and number of browser contexts are determined by the job.
-            ordinary_collection = (snapshot.managed and not effective_trial_id and not maintenance_only
-                                   and not login_bootstrap and not snapshot.recovery_claim)
+            ordinary = not (effective_trial_id or login_bootstrap or snapshot.recovery_claim)
+            count_only = investigation_collection and ordinary
+            window = None
+            if snapshot.managed and ordinary and not maintenance_only and not count_only:
+                heartbeat_slots = min(PROBE_CATEGORY_LIMITS['tick'][2], max(1, (max_calls - 4) // 2))
+                window = min(3600, min(ttl, 275) * 0.9 * heartbeat_slots)
             self.budget = SharedProbeBudget(snapshot.scheduler_db_path, self._budget_identity,
-                max_calls=max_calls, count_only=ordinary_collection)
+                max_calls=max_calls, window_seconds=window, count_only=count_only)
         self.stop_checker = stop_checker
         self.verify = verify
         self._http_client_factory = http_client_factory or httpx.AsyncClient
@@ -919,7 +924,7 @@ class BoundProxySession:
             if type(pairs) is not int or pairs not in (1, 2) or (pairs == 2 and category != 'open'):
                 _error('PROXY_UNAVAILABLE')
             for _ in range(pairs):
-                if not self.authority and not self.budget.count_only:
+                if not self.authority and not self.budget.count_only and self.budget.window_seconds is None:
                     self.guard.reserve_pair()
                 try:
                     browser_ip = await self._browser_sample()
