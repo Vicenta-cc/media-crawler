@@ -227,6 +227,48 @@ async def test_exit_http_error_logs_only_bounded_diagnostics(tmp_path, caplog, e
         with pytest.raises(route.CollectionRouteError) as caught:
             await value._http_sample()
         assert caught.value.code == code
-        assert caplog.messages == [f"EXIT_PROBE_HTTP_FAILURE code={code} cause={category} errno={number}"]
+        suffix = " ssl_type=SSLError ssl_reason=unknown ssl_verify_code=unknown" if category == "tls" else ""
+        assert caplog.messages == [f"EXIT_PROBE_HTTP_FAILURE code={code} cause={category} errno={number}" + suffix]
+    finally:
+        await value.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ssl_type", "reason", "verify_code", "expected"), [
+    (ssl.SSLCertVerificationError, "CERTIFICATE_VERIFY_FAILED", 20,
+     "ssl_type=SSLCertVerificationError ssl_reason=CERTIFICATE_VERIFY_FAILED ssl_verify_code=20"),
+    (ssl.SSLEOFError, "UNEXPECTED_EOF_WHILE_READING", None,
+     "ssl_type=SSLEOFError ssl_reason=UNEXPECTED_EOF_WHILE_READING ssl_verify_code=unknown"),
+    (ssl.SSLError, "SECRET_TOKEN", 999999,
+     "ssl_type=SSLError ssl_reason=unknown ssl_verify_code=unknown"),
+    (ssl.SSLError, "WRONG_VERSION_NUMBER\nSECRET_TOKEN", True,
+     "ssl_type=SSLError ssl_reason=unknown ssl_verify_code=unknown"),
+])
+async def test_exit_http_tls_diagnostics_allowlist_wrapped_causes(
+    tmp_path, caplog, ssl_type, reason, verify_code, expected,
+):
+    value, _ = managed_session(tmp_path, mode="legacy_direct")
+    secret = "SECRET_TOKEN https://user:password@private.invalid/path?key=secret"
+    underlying = ssl_type(1, secret)
+    underlying.reason = reason
+    underlying.verify_code = verify_code
+    underlying.verify_message = secret
+    middle = RuntimeError(secret)
+    middle.__context__ = underlying
+
+    def fail(request):
+        raise httpx.ConnectError(secret, request=request) from middle
+
+    value._http_client_factory = lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(fail))
+    try:
+        with pytest.raises(route.CollectionRouteError) as caught:
+            await value._http_sample()
+        assert caught.value.code == "PROXY_TRANSPORT_FAILED"
+        assert caplog.messages == [
+            "EXIT_PROBE_HTTP_FAILURE code=PROXY_TRANSPORT_FAILED cause=tls errno=unknown " + expected
+        ]
+        assert "SECRET_TOKEN" not in caplog.text
+        assert "private.invalid" not in caplog.text
+        assert "password" not in caplog.text
     finally:
         await value.close()

@@ -68,6 +68,34 @@ def _probe_transport_cause(error):
     return "unknown", None
 
 
+_SSL_DIAGNOSTIC_REASONS = frozenset({
+    "CERTIFICATE_VERIFY_FAILED", "UNEXPECTED_EOF_WHILE_READING", "WRONG_VERSION_NUMBER",
+    "SSLV3_ALERT_HANDSHAKE_FAILURE", "SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_EXPIRED",
+    "TLSV1_ALERT_INTERNAL_ERROR", "TLSV1_ALERT_PROTOCOL_VERSION", "TLSV1_ALERT_UNKNOWN_CA",
+    "TLSV1_ALERT_DECODE_ERROR", "TLSV1_ALERT_DECRYPT_ERROR", "DECRYPTION_FAILED_OR_BAD_RECORD_MAC",
+    "NO_SHARED_CIPHER", "UNSUPPORTED_PROTOCOL", "CERTIFICATE_REQUIRED",
+})
+
+
+def _probe_tls_diagnostics(error):
+    # Only fixed SSL class/reason labels and a bounded X509 code may enter logs.
+    for _ in range(8):
+        if isinstance(error, ssl.SSLError):
+            name = next((name for name in (
+                "SSLCertVerificationError", "SSLEOFError", "SSLZeroReturnError",
+                "SSLWantReadError", "SSLWantWriteError", "SSLSyscallError",
+            ) if isinstance(error, getattr(ssl, name))), "SSLError")
+            reason = getattr(error, "reason", None)
+            reason = reason if type(reason) is str and reason in _SSL_DIAGNOSTIC_REASONS else "unknown"
+            code = getattr(error, "verify_code", None)
+            code = code if type(code) is int and 0 <= code <= 255 else "unknown"
+            return f" ssl_type={name} ssl_reason={reason} ssl_verify_code={code}"
+        error = error.__cause__ or error.__context__
+        if error is None:
+            break
+    return " ssl_type=unknown ssl_reason=unknown ssl_verify_code=unknown"
+
+
 def fixed_echo_url(value):
     """Only an explicit HTTPS origin/path, no auth, query or fragment."""
     try:
@@ -892,8 +920,9 @@ class BoundProxySession:
             code = transport_error_code(exc, managed=self.snapshot.managed)
             cause, number = _probe_transport_cause(exc)
             logging.getLogger(__name__).warning(
-                "EXIT_PROBE_HTTP_FAILURE code=%s cause=%s errno=%s",
+                "EXIT_PROBE_HTTP_FAILURE code=%s cause=%s errno=%s%s",
                 code, cause, number if type(number) is int and -4095 <= number <= 4095 else "unknown",
+                _probe_tls_diagnostics(exc) if cause == "tls" else "",
             )
             raise CollectionRouteError(code) from None
         except Exception:
