@@ -265,6 +265,14 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
                 show_default=True,
             ),
         ] = str(config.DY_FETCH_AUTHOR_PROFILE),
+        dy_geographic_continuation: Annotated[
+            str,
+            typer.Option(
+                "--dy_geographic_continuation",
+                help="Owner-provided task-local geographic continuation options (JSON)",
+                rich_help_panel="Runtime Configuration",
+            ),
+        ] = "",
         dy_skip_profile_verify_regex: Annotated[
             str,
             typer.Option(
@@ -510,6 +518,14 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         config.ENABLE_GET_SUB_COMMENTS = enable_sub_comment
         config.ENABLE_GET_MEIDAS = enable_media
         config.DY_FETCH_AUTHOR_PROFILE = fetch_author_profile
+        if dy_geographic_continuation:
+            from tools.geographic_continuation import parse_options
+            try:
+                config.DY_GEOGRAPHIC_CONTINUATION = parse_options(dy_geographic_continuation)
+            except (ValueError, TypeError) as exc:
+                raise typer.BadParameter("Invalid geographic continuation options") from exc
+        else:
+            config.DY_GEOGRAPHIC_CONTINUATION = None
         config.DY_SKIP_PROFILE_VERIFY_REGEX = dy_skip_profile_verify_regex
         config.STREAM_ITEMS = stream_items_value
         config.DY_SKIP_AWEME_IDS_FILE = skip_aweme_ids_file

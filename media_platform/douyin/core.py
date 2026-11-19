@@ -371,6 +371,9 @@ class DouYinCrawler(AbstractCrawler):
             await context.close()
 
     async def search(self) -> None:
+        if getattr(config, "DY_GEOGRAPHIC_CONTINUATION", None):
+            from .geographic_search import search
+            return await search(self)
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
         dy_limit_count = max(1, int(getattr(config, "DY_SEARCH_PAGE_SIZE", 15)))
         skip_aweme_ids: set[str] = set()
