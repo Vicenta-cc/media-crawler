@@ -111,6 +111,62 @@ def test_missing_authority_fails_before_sqlite(tmp_path,monkeypatch):
         BoundProxySession(route(tmp_path))
 
 
+@pytest.mark.parametrize('retry_budget_available', [True, False])
+def test_echo_eof_retry_uses_real_authority_budget(tmp_path, retry_budget_available):
+    snap = route(tmp_path)
+    handle = owner.open_authority(snap, crawler_root=Path.cwd(), session_options=dict(
+        echo_url='https://echo.invalid/ip', budget_id='retry-budget',
+        max_calls=8 if retry_budget_available else 6))
+    child = '''
+import asyncio,json,sqlite3,ssl,sys,httpx
+from tools import bound_proxy as bound
+from tools.collection_route import BoundRoute,CollectionRouteError
+from tests.test_proxy_exit_observation import FakeContext
+payload=json.loads(sys.stdin.readline()); snap=BoundRoute(**payload['snapshot'])
+def denied(*a,**k): raise AssertionError('CHILD_DATABASE_ACCESS')
+sqlite3.connect=denied
+bound.ECHO_DISCONNECT_RETRY_DELAY_SECONDS=0
+calls=[]
+def send(request):
+    calls.append(request)
+    if len(calls)==3:
+        raise httpx.ConnectError('fixture') from ssl.SSLEOFError('fixture')
+    return httpx.Response(200,text='203.0.113.1')
+session=bound.BoundProxySession(snap,echo_url='https://echo.invalid/ip',budget_id='retry-budget',
+    http_client_factory=lambda **kwargs:httpx.AsyncClient(transport=httpx.MockTransport(send)))
+context=FakeContext();context._navigation_policy_guard_ready=True
+context._collection_native_echo_guard_url='https://echo.invalid/ip'
+async def run():
+    try:
+        await session.open_context(context)
+        if payload['available']:
+            await session._probe('tick')
+            assert len(calls)==4 and len(context.urls)==4
+            assert session.budget.snapshot()['used']==8
+        else:
+            try: await session._probe('tick')
+            except CollectionRouteError as exc: assert exc.code=='PROBE_BUDGET_EXHAUSTED'
+            else: raise AssertionError('retry ignored remote budget')
+            assert len(calls)==3 and len(context.urls)==3
+            assert session.budget.snapshot()['used']==6
+    finally: await session.close()
+asyncio.run(run())
+print('retry-verified')
+'''
+    proc = subprocess.Popen([sys.executable, '-c', child], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env={**os.environ, **handle.env}, pass_fds=handle.pass_fds)
+    handle.bind_child(proc.pid)
+    try:
+        out, err = proc.communicate(json.dumps({'snapshot': asdict(snap), 'available': retry_budget_available})+'\n', timeout=15)
+        assert proc.returncode == 0, err
+        assert out.strip().endswith('retry-verified')
+    finally:
+        handle.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_reserve_replay_uses_same_transaction_and_never_refunds(tmp_path):
     snap=route(tmp_path)
     for scope in snap.scope_ids:

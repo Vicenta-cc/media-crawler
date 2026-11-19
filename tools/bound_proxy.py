@@ -26,12 +26,29 @@ from tools.collection_route import (
 
 
 BROWSER_ECHO_TIMEOUT_SECONDS = 30
+ECHO_DISCONNECT_RETRY_DELAY_SECONDS = 1
 # Category counter column, position in a usage checkpoint, and maximum reservations.
 PROBE_CATEGORY_LIMITS = {'open': ('opens', 1, 10), 'tick': ('ticks', 2, 24), 'boundary': ('boundaries', 3, 12)}
 
 
 def _error(code='PROXY_CONFIG_INVALID'):
     raise CollectionRouteError(code)
+
+
+class _EchoTLSDisconnect(CollectionRouteError):
+    """A single HTTP echo attempt failed with an unexpected TLS EOF."""
+
+
+def _is_echo_tls_disconnect(error):
+    if not isinstance(error, httpx.ConnectError):
+        return False
+    for _ in range(8):
+        if isinstance(error, ssl.SSLError):
+            return isinstance(error, ssl.SSLEOFError)
+        error = error.__cause__ or error.__context__
+        if error is None:
+            break
+    return False
 
 
 def transport_error_code(error, *, managed=False):
@@ -924,9 +941,58 @@ class BoundProxySession:
                 code, cause, number if type(number) is int and -4095 <= number <= 4095 else "unknown",
                 _probe_tls_diagnostics(exc) if cause == "tls" else "",
             )
-            raise CollectionRouteError(code) from None
+            error_type = _EchoTLSDisconnect if _is_echo_tls_disconnect(exc) else CollectionRouteError
+            raise error_type(code) from None
         except Exception:
             raise CollectionRouteError('PROXY_UNAVAILABLE') from None
+
+    async def _reserve_probe_pairs(self, category):
+        options = dict(category=category, use_remaining=self._login_bootstrap and category == 'open')
+        if self.authority:
+            return await self.authority.acall('probe_reserve', options)
+        return self.budget.reserve(**options)
+
+    async def _sample_probe_pair(self, category):
+        previous_browser_ip = None
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(ECHO_DISCONNECT_RETRY_DELAY_SECONDS)
+                await self.check_stop_async()
+                # The failed pair remains charged. Reserve both fresh sends,
+                # including through the authority in production Camoufox runs.
+                pairs = await self._reserve_probe_pairs(category)
+                if type(pairs) is not int or pairs != 1:
+                    _error('PROXY_UNAVAILABLE')
+            if not self.authority and not self.budget.count_only and self.budget.window_seconds is None:
+                self.guard.reserve_pair()
+            try:
+                browser_ip = await self._browser_sample()
+            except CollectionRouteError as browser_error:
+                if browser_error.code == 'PROXY_AUTH_FAILED' and not self.snapshot.managed:
+                    raise browser_error from None
+                if browser_error.code in {'PROXY_UNAVAILABLE', 'PROXY_AUTH_FAILED'}:
+                    # Diagnose browser failure with the already-charged HTTP
+                    # send, but do not turn a browser failure into an EOF retry.
+                    try:
+                        await self._http_sample()
+                    except CollectionRouteError as http_error:
+                        if http_error.code in {'PROXY_AUTH_FAILED', 'PROXY_CONNECTION_REFUSED', 'PROXY_TRANSPORT_FAILED'}:
+                            raise CollectionRouteError(http_error.code) from None
+                    if browser_error.code == 'PROXY_AUTH_FAILED':
+                        raise CollectionRouteError('PROXY_UNAVAILABLE') from None
+                raise browser_error from None
+            if previous_browser_ip is not None and browser_ip != previous_browser_ip:
+                _error('PROXY_EXIT_CHANGED')
+            previous_browser_ip = browser_ip
+            try:
+                http_ip = await self._http_sample()
+            except _EchoTLSDisconnect:
+                if attempt:
+                    raise
+                logging.getLogger(__name__).warning(
+                    'EXIT_PROBE_RETRY cause=tls_eof retry=1 max_retries=1')
+                continue
+            return browser_ip, http_ip
 
     async def _probe(self, category):
         try:
@@ -943,36 +1009,13 @@ class BoundProxySession:
             await self.check_stop_async()
             if self.context is None:
                 _error('PROXY_UNAVAILABLE')
-            if self.authority:
-                pairs = await self.authority.acall('probe_reserve', dict(category=category,
-                    use_remaining=self._login_bootstrap and category == 'open'))
-            else:
-                pairs = self.budget.reserve(category, use_remaining=self._login_bootstrap and category == 'open')
+            pairs = await self._reserve_probe_pairs(category)
             # The shared reservation already charged the full attempt, including
             # both sends. A second lifetime debit here would stop healthy runs.
             if type(pairs) is not int or pairs not in (1, 2) or (pairs == 2 and category != 'open'):
                 _error('PROXY_UNAVAILABLE')
             for _ in range(pairs):
-                if not self.authority and not self.budget.count_only and self.budget.window_seconds is None:
-                    self.guard.reserve_pair()
-                try:
-                    browser_ip = await self._browser_sample()
-                except CollectionRouteError as browser_error:
-                    if browser_error.code=='PROXY_AUTH_FAILED' and not self.snapshot.managed:
-                        raise browser_error from None
-                    if browser_error.code in {'PROXY_UNAVAILABLE','PROXY_AUTH_FAILED'}:
-                        # A generic Chromium HTTP failure doesn't identify407.
-                        # Use the already-reserved pair's HTTP attempt for exact
-                        # diagnosis; never relabel generic tunnel failures auth.
-                        try:
-                            await self._http_sample()
-                        except CollectionRouteError as http_error:
-                            if http_error.code in {'PROXY_AUTH_FAILED', 'PROXY_CONNECTION_REFUSED', 'PROXY_TRANSPORT_FAILED'}:
-                                raise http_error from None
-                        if browser_error.code == 'PROXY_AUTH_FAILED':
-                            raise CollectionRouteError('PROXY_UNAVAILABLE') from None
-                    raise browser_error from None
-                http_ip = await self._http_sample()
+                browser_ip, http_ip = await self._sample_probe_pair(category)
                 if self.maintenance_only:
                     if browser_ip != http_ip or (self._maintenance_ip is not None and self._maintenance_ip != browser_ip):
                         _error('PROXY_EXIT_CHANGED')
