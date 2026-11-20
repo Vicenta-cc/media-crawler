@@ -161,6 +161,7 @@ class BoundRoute:
     safety_db_path: str = field(default='', repr=False)
     recovery_claim: str = field(default='', repr=False)
     login_bootstrap: bool = field(default=False, repr=False)
+    local_direct_pinned: bool = field(default=False, repr=False)
 
     def __repr__(self):
         return "BoundRoute(schema_version=1, route_mode='proxy_required')"
@@ -248,7 +249,7 @@ def validate_route_envelope(envelope, *, account_id, platform="dy", profile_key=
     if not isinstance(envelope, dict):
         _invalid()
     extra = set(envelope) - ENVELOPE_FIELDS
-    if extra and (not MANAGED_FIELDS <= extra or bool(extra - MANAGED_FIELDS - {'safety_db_path', 'recovery_claim', 'login_bootstrap'})):
+    if extra and (not MANAGED_FIELDS <= extra or bool(extra - MANAGED_FIELDS - {'safety_db_path', 'recovery_claim', 'login_bootstrap', 'local_direct_pinned'})):
         _invalid()
     if not extra:
         fields = ENVELOPE_FIELDS
@@ -323,13 +324,20 @@ def validate_route_envelope(envelope, *, account_id, platform="dy", profile_key=
     safety_db = envelope.get('safety_db_path', '')
     if safety_db and (not isinstance(safety_db, str) or not os.path.isabs(safety_db) or '\x00' in safety_db):
         _invalid()
+    pinned = envelope.get('local_direct_pinned', False)
+    if type(pinned) is not bool or pinned and (
+            not managed or envelope['route_mode'] != 'legacy_direct' or proxy_id != 'service-direct'
+            or not safety_db or envelope.get('login_bootstrap') or envelope.get('recovery_claim')
+            or expires_at is not None or not 0 < exit_at <= time.time()
+            or credentials['username'] or credentials['password']):
+        _invalid()
     snapshot = BoundRoute(platform, account_id, derived_profile, proxy_id, binding_revision,
                       config_revision, host, endpoint['port'], credentials['username'],
                       credentials['password'], expires_at, exit_ip, exit_at,
                       scheduler['db_path'], scopes, envelope['route_mode'], 1,
                       envelope.get('operation_id', ''), envelope.get('lease_id', ''),
                       lease_version, envelope.get('owner_id', ''), exit_generation,
-                      digest, envelope.get('context_id', ''), safety_db, envelope.get('recovery_claim', ''), envelope.get('login_bootstrap', False))
+                      digest, envelope.get('context_id', ''), safety_db, envelope.get('recovery_claim', ''), envelope.get('login_bootstrap', False), pinned)
     if managed:
         snapshot.require_not_expired()
         if snapshot_digest(snapshot) != digest:
@@ -355,6 +363,7 @@ def snapshot_digest(snapshot):
         **({'safety_db_path': snapshot.safety_db_path} if snapshot.safety_db_path else {}),
         **({'recovery_claim': snapshot.recovery_claim} if snapshot.recovery_claim else {}),
         **({'login_bootstrap': True} if snapshot.login_bootstrap else {}),
+        **({'local_direct_pinned': True} if snapshot.local_direct_pinned else {}),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     return hashlib.sha256(raw).hexdigest()
@@ -379,6 +388,8 @@ def route_ack(snapshot, *, owner_id, lease_version, context_id=None, now=None, t
 
 def serialize_route(snapshot):
     """Return secret-bearing bytes for the anonymous pipe ONLY."""
+    if type(snapshot.local_direct_pinned) is not bool or snapshot.local_direct_pinned and not snapshot.managed:
+        _invalid()
     observed = None if snapshot.observed_exit_ip is None else {
         'ip': snapshot.observed_exit_ip, 'observed_at': snapshot.observed_exit_at,
     }
@@ -399,6 +410,8 @@ def serialize_route(snapshot):
             envelope['safety_db_path'] = snapshot.safety_db_path
         if snapshot.recovery_claim:
             envelope['recovery_claim'] = snapshot.recovery_claim
+        if snapshot.local_direct_pinned:
+            envelope['local_direct_pinned'] = True
         if snapshot.login_bootstrap:
             envelope['login_bootstrap'] = True
     validate_route_envelope(envelope, account_id=snapshot.account_id, platform=snapshot.platform)
@@ -588,15 +601,22 @@ def validate_collection_route_provenance(value):
 
 
 def collection_route_provenance(snapshot, receipt, *, observation_id, source_task_id,
-                                source_batch_id, collected_at, context_id):
+                                source_batch_id, collected_at, context_id, pinned_context_active=False):
     snapshot.require_not_expired(collected_at)
-    require_probe_receipt(snapshot, receipt, context_id, now=collected_at)
+    if snapshot.local_direct_pinned:
+        if (pinned_context_active is not True or context_id != snapshot.context_id or receipt is not None
+                or snapshot.observed_exit_at > collected_at):
+            raise CollectionRouteError('PROXY_UNAVAILABLE')
+        ip, observed_at = snapshot.observed_exit_ip, snapshot.observed_exit_at
+    else:
+        require_probe_receipt(snapshot, receipt, context_id, now=collected_at)
+        ip, observed_at = receipt.ip, receipt.observed_at
     return validate_collection_route_provenance(dict(
         schema_version=1, observation_id=observation_id, source_task_id=source_task_id,
         source_batch_id=source_batch_id, collected_at=collected_at, platform=snapshot.platform,
         source_account_id=snapshot.account_id, route_mode=snapshot.route_mode,
         proxy_id=snapshot.proxy_id, binding_revision=snapshot.binding_revision,
-        config_revision=snapshot.config_revision, observed_exit_ip=receipt.ip,
-        observed_exit_at=receipt.observed_at,
+        config_revision=snapshot.config_revision, observed_exit_ip=ip,
+        observed_exit_at=observed_at,
         **({key:getattr(snapshot,key) for key in PROVENANCE_MANAGED_FIELDS} if snapshot.managed else {}),
     ))

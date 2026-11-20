@@ -321,8 +321,29 @@ def validate_safety_connection(c, safety_fence, now):
     recovery = bool(account and safety_fence.get('recovery_claim') and account[0] == safety_fence['recovery_claim'] and account[1] in {'claimed','manual_claimed'})
     if recovery and account[1]=='manual_claimed':
         recovery=bool(c.execute("SELECT 1 FROM safety.crawler_manual_recovery_operations WHERE account_id=? AND claim=? AND owner_id=? AND state='claimed'",(safety_fence['account_id'],safety_fence['recovery_claim'],safety_fence['owner_id'])).fetchone())
+    pinned = safety_fence.get('local_direct_pinned') is True
+    if pinned and row:
+        # A newer observation on another service exit invalidates the pin even
+        # though the historical row (and its generation) can still exist.
+        valid = c.execute('''SELECT 1 FROM safety.crawler_shared_exits s
+            WHERE s.exit_key=? AND s.service_exit=1 AND s.observed_at>=?
+              AND NOT EXISTS (SELECT 1 FROM safety.crawler_shared_exits other
+                  WHERE other.service_exit=1 AND other.exit_key!=s.exit_key
+                    AND other.observed_at>=?)
+              AND EXISTS (SELECT 1 FROM safety.crawler_accounts a
+                  WHERE a.id=? AND a.status='active' AND a.route_state='active'
+                    AND a.platform='dy' AND a.proxy_required=0 AND coalesce(a.proxy_id,'')=''
+                    AND a.route_mode!='direct_degraded' AND a.binding_revision=?
+                    AND a.shared_exit_key=s.exit_key AND a.shared_exit_generation=s.generation
+                    AND length(a.auth_state_ciphertext)>0
+                    AND (a.paused_until IS NULL OR a.paused_until<=?))''',
+            (safety_fence['exit_ip'], safety_fence['pinned_observed_at'], safety_fence['pinned_observed_at'],
+             safety_fence['account_id'], safety_fence['binding_revision'], now)
+        ).fetchone()
+        if not valid:
+            raise RuntimeError('ACCOUNT_CHALLENGE')
     if (not row or row[0] != safety_fence['generation'] or (row[3] and not recovery)
-            or not 0 <= now - row[1] <= safety_fence['ttl']
+            or row[1] > now or (not pinned and now - row[1] > safety_fence['ttl'])
             or (row[2] is not None and row[2] > now and not (recovery and account[1]=='manual_claimed'))
             or not admission or tuple(admission) != (safety_fence['account_id'], safety_fence['exit_ip'], safety_fence['generation'], 'active')):
         raise RuntimeError('ACCOUNT_CHALLENGE')

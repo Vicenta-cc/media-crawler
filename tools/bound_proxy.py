@@ -180,6 +180,21 @@ def emit_browser_guard_stopped(snapshot, reason):
         return False
 
 
+def _emit_pinned_context(snapshot, *, closed):
+    frame = dict(type='pinned_context_closed' if closed else 'pinned_context_ready',
+                 operation_id=snapshot.operation_id, lease_id=snapshot.lease_id,
+                 context_id=snapshot.context_id, snapshot_digest=snapshot.snapshot_digest)
+    try:
+        fd = int(os.environ['MEDIACRAWLER_PROXY_RECEIPT_FD'])
+        if fd < 3 or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        data = (json.dumps(frame, separators=(',', ':')) + '\n').encode()
+        os.set_blocking(fd, False)
+        return os.write(fd, data) == len(data)
+    except (KeyError, ValueError, OSError):
+        return False
+
+
 def emit_probe_receipt(snapshot, receipt, *, closed=False, env=None):
     """Best-effort nonblocking public ACK pipe. False means parent must defer."""
     env = os.environ if env is None else env
@@ -435,6 +450,11 @@ class BoundProxySession:
         self._login_bootstrap = login_bootstrap
         if type(maintenance_only) is not bool or type(investigation_collection) is not bool:
             _error()
+        if snapshot.local_direct_pinned and (not snapshot.managed or snapshot.route_mode != 'legacy_direct'
+                or not snapshot.safety_db_path or maintenance_only or effective_trial_id or login_bootstrap
+                or snapshot.recovery_claim):
+            _error()
+        self.pinned_context_active = False
         self.maintenance_only = maintenance_only
         self._maintenance_ip = None
         self.echo_url = fixed_echo_url(echo_url or os.getenv('MEDIACRAWLER_PROXY_ECHO_URL', ''))
@@ -690,7 +710,20 @@ class BoundProxySession:
             self._echo_context_handler = context_echo_only
             await context.route(self._echo_pattern, context_echo_only)
         try:
-            await self._probe('open')
+            if self.snapshot.local_direct_pinned:
+                if self.authority is None:
+                    _error('PROXY_UNAVAILABLE')
+                self._native_echo_guard()
+                from tools.request_authority import RemoteGate
+                result = await self.authority.acall('authorize_pinned_context')
+                if not isinstance(result, dict) or set(result) != {'trial_enabled'} or result['trial_enabled'] is not False:
+                    _error('PROXY_REVISION_MISMATCH')
+                self.authorize_pinned_context(self.context_id)
+                self._gate = RemoteGate(self.authority, stop_checker=self.check_stop_async)
+                if not _emit_pinned_context(self.snapshot, closed=False):
+                    _error('SUPPLEMENT_DEFERRED')
+            else:
+                await self._probe('open')
         except CollectionRouteError as exc:
             self._stopped = exc.code
             raise
@@ -709,7 +742,7 @@ class BoundProxySession:
 
     async def reopen_after_context_closed(self):
         """Reuse one operation/channel for an explicit persisted-profile check."""
-        if (not self._physical_context_closed or not self._browser_closed or self.context is not None
+        if (self.snapshot.local_direct_pinned or not self._physical_context_closed or not self._browser_closed or self.context is not None
                 or self._periodic_task is not None or any(not task.done() for task in self._background_tasks)):
             _error('PROXY_UNAVAILABLE')
         await self.check_stop_async()
@@ -723,6 +756,15 @@ class BoundProxySession:
 
     async def close(self):
         self._browser_closed=True
+        if self.pinned_context_active:
+            self.revoke_pinned_context()
+            if self.authority:
+                try:
+                    await self.authority.acall('close_pinned_context')
+                except CollectionRouteError:
+                    pass  # Disconnected children cannot obtain further grants.
+                finally:
+                    _emit_pinned_context(self.snapshot, closed=True)
         if self.receipt is not None and not self.maintenance_only:
             emit_probe_receipt(self.snapshot, self.receipt, closed=True)
         task, self._periodic_task = self._periodic_task, None
@@ -794,21 +836,15 @@ class BoundProxySession:
         self.check_stop()
         now = time.time()
         fence = self._safety_fence()
-        key = self.snapshot.observed_exit_ip
-        from tools.persistent_request_gate import reservation_transaction
+        from tools.persistent_request_gate import reservation_transaction, validate_safety_connection
         with reservation_transaction(self.budget._connect(), fence) as db:
-            if fence:
-                row = db.execute('SELECT generation,observed_at,paused_until,pause_reason FROM safety.crawler_shared_exits WHERE exit_key=?', (key,)).fetchone()
-                admission = db.execute('SELECT account_id,exit_key,generation,state FROM safety.crawler_route_admissions WHERE operation_id=?', (self.snapshot.operation_id,)).fetchone()
-                account = db.execute('SELECT recovery_claim,recovery_state FROM safety.crawler_accounts WHERE id=?',(self.snapshot.account_id,)).fetchone()
-                recovery = bool(account and self.snapshot.recovery_claim and account[0] == self.snapshot.recovery_claim and account[1] in {'claimed','manual_claimed'})
-                if recovery and account[1]=='manual_claimed':
-                    recovery=bool(db.execute("SELECT 1 FROM safety.crawler_manual_recovery_operations WHERE account_id=? AND claim=? AND owner_id=? AND state='claimed'",(self.snapshot.account_id,self.snapshot.recovery_claim,self.snapshot.owner_id)).fetchone())
-                if (not row or row[0] != self.snapshot.exit_generation or (row[3] and not recovery)
-                        or not 0 <= now-row[1] <= 300 or (row[2] is not None and row[2] > now and not (recovery and account[1]=='manual_claimed'))
-                        or not admission or tuple(admission) != (self.snapshot.account_id,key,self.snapshot.exit_generation,'active')):
-                    self._reservation_stop_reason='SHARED_ADMISSION_GUARD'
-                    _error('PROXY_UNAVAILABLE')
+            try:
+                validate_safety_connection(db, fence, now)
+            except RuntimeError as exc:
+                if str(exc) != 'ACCOUNT_CHALLENGE':
+                    raise
+                self._reservation_stop_reason = 'SHARED_ADMISSION_GUARD'
+                _error('PROXY_UNAVAILABLE')
             for scope in self.snapshot.scope_ids:
                 cooldown=db.execute('SELECT cooldown_until FROM request_scheduler_state WHERE platform=?',(scope,)).fetchone()
                 if cooldown and cooldown[0]>now:
@@ -819,7 +855,11 @@ class BoundProxySession:
         try:
             while True:
                 await asyncio.sleep(self._next_probe_delay())
-                await self._probe('tick')
+                if self.snapshot.local_direct_pinned:
+                    await self.check_stop_async()
+                    await self._validate_browser_safety_async()
+                else:
+                    await self._probe('tick')
         except asyncio.CancelledError:
             raise
         except CollectionRouteError as exc:
@@ -1051,21 +1091,43 @@ class BoundProxySession:
     def _safety_fence(self):
         if not self.snapshot.safety_db_path:
             return None
-        return dict(db_path=self.snapshot.safety_db_path, exit_ip=self.snapshot.observed_exit_ip,
+        fence = dict(db_path=self.snapshot.safety_db_path, exit_ip=self.snapshot.observed_exit_ip,
             account_id=self.snapshot.account_id, generation=self.snapshot.exit_generation,
             operation_id=self.snapshot.operation_id, ttl=300, recovery_claim=self.snapshot.recovery_claim, owner_id=self.snapshot.owner_id)
+        if self.snapshot.local_direct_pinned:
+            fence.update(local_direct_pinned=True, binding_revision=self.snapshot.binding_revision,
+                         pinned_observed_at=self.snapshot.observed_exit_at)
+        return fence
+
+    def authorize_pinned_context(self, context_id):
+        if (not self.snapshot.local_direct_pinned or self._browser_closed or self._stopped
+                or context_id != self.snapshot.context_id):
+            _error('PROXY_UNAVAILABLE')
+        self.context_id = context_id
+        self.pinned_context_active = True
+
+    def revoke_pinned_context(self):
+        self.pinned_context_active = False
+        self._gate = None
+
+    def business_scopes(self):
+        if self.snapshot.local_direct_pinned:
+            if not self.pinned_context_active or self._browser_closed or self._stopped:
+                _error('PROXY_UNAVAILABLE')
+            return self.snapshot.scope_ids
+        return self.guard.require_business(self.receipt, self.context_id)
 
     def _make_gate(self):
         if self.authority:
             from dataclasses import asdict
             from tools.request_authority import RemoteGate, RemoteTrial
-            self.guard.require_business(self.receipt, self.context_id)
+            self.business_scopes()
             result = self.authority.call('make_gate', dict(receipt=asdict(self.receipt)))
             self.trial_limits = RemoteTrial(self.authority) if result['trial_enabled'] else None
             return RemoteGate(self.authority, stop_checker=self.check_stop_async)
         from tools.persistent_request_gate import RequestScheduler, MultiScopeGate, configured_gate
         if self._reuse_existing_policy:
-            scopes = self.guard.require_business(self.receipt, self.context_id)
+            scopes = self.business_scopes()
             try:
                 with self.budget._connect() as db:
                     rows = dict(db.execute('SELECT platform,limits_json FROM request_scheduler_policy'))
@@ -1121,7 +1183,7 @@ class BoundProxySession:
         else:
             policy = dict(self._policy)
             account_policy = policy
-        scopes = self.guard.require_business(self.receipt, self.context_id)
+        scopes = self.business_scopes()
         if self.snapshot.route_mode == 'direct_degraded':
             account_policy = {**account_policy, 'min_interval': max(9.0, account_policy['min_interval']), 'per_minute': min(6, account_policy['per_minute'])}
         try:
@@ -1141,11 +1203,11 @@ class BoundProxySession:
             _error('PROXY_UNAVAILABLE')
         await self.check_stop_async()
         self.snapshot.require_not_expired()
-        if self.receipt is None or self.context is None:
+        if self.context is None or (not self.snapshot.local_direct_pinned and self.receipt is None):
             _error('PROXY_UNAVAILABLE')
-        if time.time() - self.receipt.observed_at >= self.guard.ttl:
+        if not self.snapshot.local_direct_pinned and time.time() - self.receipt.observed_at >= self.guard.ttl:
             await self._probe('boundary')
-        self.guard.require_business(self.receipt, self.context_id)
+        self.business_scopes()
         return self._gate
 
     @asynccontextmanager
@@ -1154,7 +1216,7 @@ class BoundProxySession:
         try:
             async with gate.slot(operation, timeout=timeout, max_wait=max_wait) as waited:
                 await self.check_stop_async()
-                self.guard.require_business(self.receipt, self.context_id)
+                self.business_scopes()
                 if self.trial_limits is not None:
                     try:
                         if self.authority:
@@ -1185,7 +1247,7 @@ class BoundProxySession:
         return collection_route_provenance(self.snapshot, self.receipt, observation_id=observation_id,
                                           source_task_id=source_task_id, source_batch_id=source_batch_id,
                                           collected_at=time.time() if collected_at is None else collected_at,
-                                          context_id=self.context_id)
+                                          context_id=self.context_id, pinned_context_active=self.pinned_context_active)
 
     async def provenance_async(self, *, observation_id, source_task_id, source_batch_id, collected_at=None):
         if self.maintenance_only:
@@ -1194,4 +1256,4 @@ class BoundProxySession:
         return collection_route_provenance(self.snapshot, self.receipt, observation_id=observation_id,
                                           source_task_id=source_task_id, source_batch_id=source_batch_id,
                                           collected_at=time.time() if collected_at is None else collected_at,
-                                          context_id=self.context_id)
+                                          context_id=self.context_id, pinned_context_active=self.pinned_context_active)
