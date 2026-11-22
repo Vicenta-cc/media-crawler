@@ -435,6 +435,7 @@ class BoundProxySession:
             _error('PROXY_REVISION_MISMATCH')
         self._lease_ack = self.snapshot.require_managed_ack(ack, lease_version=ack.get('lease_version')) if ack is not None else obtain_route_ack(snapshot)
         self._lease_renewer = lease_renewer
+        self._authority_owner = authority_owner
         self._lease_lock = threading.RLock()
         if self.authority:
             self.authority.call('initialize')
@@ -515,7 +516,7 @@ class BoundProxySession:
             except RuntimeError:
                 loop = None
             def lost_authority():
-                self._stopped = 'PROXY_UNAVAILABLE'
+                self._stopped = self._stopped or 'PROXY_UNAVAILABLE'
                 if loop is not None and not loop.is_closed():
                     loop.call_soon_threadsafe(self._authority_lost)
             self.authority.on_disconnect = lost_authority
@@ -562,6 +563,8 @@ class BoundProxySession:
 
     async def _validate_browser_safety_async(self):
         if self.authority:
+            if self._stopped:
+                _error(self._stopped)
             if self._browser_closed:
                 _error('PROXY_UNAVAILABLE')
             task = self._browser_validation_task
@@ -575,6 +578,18 @@ class BoundProxySession:
                 # Coalesce only overlapping validations. No decision is cached
                 # after completion, so the next wave reads current pause state.
                 await asyncio.shield(task)
+                # Another guard may stop this session while validation waits.
+                # Do not let an earlier successful decision revive traffic.
+                if self._stopped:
+                    _error(self._stopped)
+                if self._browser_closed:
+                    _error('PROXY_UNAVAILABLE')
+            except CollectionRouteError as exc:
+                if exc.code == 'SCHEDULER_DATABASE_BUSY' and not self._stopped:
+                    # Preserve the owner's exhausted contention cause through
+                    # the guard's page teardown and subsequent provenance check.
+                    self._stopped = exc.code
+                raise
             finally:
                 if task.done() and self._browser_validation_task is task:
                     self._browser_validation_task = None
@@ -607,16 +622,37 @@ class BoundProxySession:
             _error(self._stopped)
         self.snapshot.require_not_expired(allow_unknown=True)
         try:
-            with self.budget._connect() as db:
-                row = db.execute('SELECT stop_code FROM collection_route_health WHERE proxy_id=? AND config_revision=?', (self._health_key(), self.snapshot.config_revision)).fetchone()
+            row = self._read_route_health()
             if row and not self.maintenance_only:
                 _error(row[0])
         except sqlite3.Error:
+            if self._authority_owner:
+                raise
             _error('PROXY_UNAVAILABLE')
         if self.stop_checker:
             result = self.stop_checker()
             if result:
                 _error(result if isinstance(result, str) else 'PROXY_UNAVAILABLE')
+
+    def _read_route_health(self):
+        # This exact SELECT has no side effects. Certify retry only after its
+        # private connection has closed; renewal above is a separate write.
+        db = self.budget._connect()
+        error = None
+        try:
+            row = db.execute(
+                'SELECT stop_code FROM collection_route_health WHERE proxy_id=? AND config_revision=?',
+                (self._health_key(), self.snapshot.config_revision),
+            ).fetchone()
+        except sqlite3.Error as exc:
+            error = exc
+        finally:
+            db.close()
+        if error is not None:
+            error.reservation_step = 'health_read'
+            error.reservation_rolled_back = True
+            raise error
+        return row
 
     def _event(self, code, receipt=None):
         event = dict(schema_version=1, code=code, proxy_id=self.snapshot.proxy_id,
@@ -667,7 +703,7 @@ class BoundProxySession:
         if self.authority:
             loop = asyncio.get_running_loop()
             def lost_authority():
-                self._stopped = 'PROXY_UNAVAILABLE'
+                self._stopped = self._stopped or 'PROXY_UNAVAILABLE'
                 if not loop.is_closed():
                     loop.call_soon_threadsafe(self._authority_lost)
             self.authority.on_disconnect = lost_authority
@@ -798,7 +834,7 @@ class BoundProxySession:
         emit_browser_guard_stopped(self.snapshot,reason)
 
     def _authority_lost(self):
-        self._stopped = 'PROXY_UNAVAILABLE'
+        self._stopped = self._stopped or 'PROXY_UNAVAILABLE'
         if self.context is not None and not self._browser_closed:
             self._spawn_background(self._close_for_authority_loss())
 
@@ -811,7 +847,8 @@ class BoundProxySession:
     def _stop_background(self, reason=None):
         if reason is not None:self.record_browser_guard_stop(reason)
         # Admission and cooldown stops are local safety decisions.
-        self._stopped='PROXY_UNAVAILABLE'
+        if self._stopped != 'SCHEDULER_DATABASE_BUSY':
+            self._stopped='PROXY_UNAVAILABLE'
         if self.context is not None:
             self._spawn_background(self._close_for_stop())
 

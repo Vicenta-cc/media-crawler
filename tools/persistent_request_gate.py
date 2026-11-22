@@ -84,10 +84,7 @@ def renew_scope_tokens(db_path, scope_tokens, *, pid, start_identity, safety_fen
     now = time.time() if now is None else float(now)
     if not math.isfinite(now):
         raise ValueError('invalid renewal time')
-    with sqlite3.connect(db_path, timeout=.2) as connection:
-        if safety_fence:
-            connection.execute('ATTACH DATABASE ? AS safety', (safety_fence['db_path'],))
-        connection.execute('BEGIN IMMEDIATE')
+    with reservation_transaction(sqlite3.connect(db_path, timeout=.2), safety_fence) as connection:
         validate_safety_connection(connection, safety_fence, now)
         for scope, token in scope_tokens.items():
             row = connection.execute('SELECT l.platform,l.pid,i.start_identity FROM request_scheduler_leases l JOIN crawler_authority_process_leases i ON i.token=l.token AND i.pid=l.pid WHERE l.token=?', (token,)).fetchone()

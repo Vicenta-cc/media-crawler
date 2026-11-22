@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import os
 import socket
+import select
 import sys
 import threading
 import time
@@ -19,6 +20,9 @@ ENV_FD = "MEDIACRAWLER_REQUEST_AUTHORITY_FD"
 ENV_CHANNEL = "MEDIACRAWLER_REQUEST_AUTHORITY_CHANNEL"
 MAX_FRAME = 16384
 TIMEOUT = 5.0
+DATABASE_RECOVERY_SECONDS = 10.0
+DATABASE_RECOVERY_DELAY = 0.1
+_RECOVERABLE_OPERATIONS = frozenset({"browser_validate", "check_stop", "reserve", "consume", "renew_request"})
 REQUEST_KINDS = frozenset(
     {
         "api",
@@ -74,6 +78,8 @@ class AuthorityClient:
         }
         self.pending = {}
         self.lock = threading.Lock()
+        self.send_lock = threading.Lock()
+        self.closed_event = threading.Event()
         self.sequence = 0
         self.closed = False
         self.on_disconnect = None
@@ -104,15 +110,15 @@ class AuthorityClient:
                     if future is None or future.done():
                         continue
                     if reply.get("ok") is True:
-                        future.set_result(reply.get("result"))
+                        self._resolve(future, result=reply.get("result"))
                     else:
                         from tools.collection_route import CollectionRouteError
 
-                        future.set_exception(
-                            CollectionRouteError(
-                                reply.get("error", "PROXY_UNAVAILABLE")
-                            )
-                        )
+                        error = CollectionRouteError(reply.get("error", "PROXY_UNAVAILABLE"))
+                        error.retryable = (error.code == "SCHEDULER_DATABASE_BUSY"
+                                           and reply.get("retryable") is True)
+                        self._resolve(future, error=error)
+
         except (OSError, ValueError, KeyError, TypeError):
             pass
         finally:
@@ -123,6 +129,7 @@ class AuthorityClient:
             if self.closed:
                 return
             self.closed = True
+            self.closed_event.set()
             pending, self.pending = self.pending, {}
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
@@ -134,59 +141,125 @@ class AuthorityClient:
             callback()
         for future in pending.values():
             if not future.done():
-                future.set_exception(_error())
+                self._resolve(future, error=_error())
 
-    def submit(self, operation, payload=None, *, request_id=None):
+    @staticmethod
+    def _resolve(future, *, result=None, error=None):
+        try:
+            if error is None:
+                future.set_result(result)
+            else:
+                future.set_exception(error)
+        except concurrent.futures.InvalidStateError:
+            # A cancelled async waiter may race the reader. Never kill the channel.
+            pass
+
+    def submit(self, operation, payload=None, *, request_id=None, deadline=None):
         request_id = request_id or uuid4().hex
         future = concurrent.futures.Future()
-        with self.lock:
-            if self.closed or len(self.pending) >= 64 or request_id in self.pending:
-                raise _error()
-            self.sequence += 1
-            frame = {
-                "version": 1,
-                "channel": self.channel,
-                "sequence": self.sequence,
-                "request_id": request_id,
-                "identity": self.identity,
-                "pid": os.getpid(),
-                "deadline": time.time() + TIMEOUT,
-                "operation": operation,
-                "payload": payload or {},
-            }
-            encoded = (
-                json.dumps(frame, allow_nan=False, separators=(",", ":")) + "\n"
-            ).encode()
-            if len(encoded) > MAX_FRAME:
-                raise _error()
-            self.pending[request_id] = future
+        # Serialize frames without holding the reader's pending-map lock over I/O.
+        deadline = deadline if deadline is not None else time.time() + TIMEOUT
+        send_end = time.monotonic() + max(0, deadline - time.time())
+        if not self.send_lock.acquire(timeout=max(0, send_end - time.monotonic())):
+            raise _error()
+        try:
+            with self.lock:
+                if self.closed or len(self.pending) >= 64 or request_id in self.pending:
+                    raise _error()
+                sequence = self.sequence + 1
+                frame = {"version": 1, "channel": self.channel, "sequence": sequence,
+                         "request_id": request_id, "identity": self.identity, "pid": os.getpid(),
+                         "deadline": deadline if deadline is not None else time.time() + TIMEOUT,
+                         "operation": operation, "payload": payload or {}}
+                encoded = (json.dumps(frame, allow_nan=False, separators=(",", ":")) + "\n").encode()
+                if len(encoded) > MAX_FRAME:
+                    raise _error()
+                self.sequence = sequence
+                self.pending[request_id] = future
             try:
-                self.socket.sendall(encoded)
-            except OSError:
-                self.pending.pop(request_id, None)
+                remaining = memoryview(encoded)
+                while remaining:
+                    budget = send_end - time.monotonic()
+                    if budget <= 0 or not select.select([], [self.socket], [], budget)[1]:
+                        raise TimeoutError()
+                    try:
+                        sent = self.socket.send(remaining, socket.MSG_DONTWAIT)
+                    except BlockingIOError:
+                        continue
+                    if sent <= 0:
+                        raise OSError("authority channel closed")
+                    remaining = remaining[sent:]
+            except (OSError, ValueError):
+                self.close()
                 raise _error() from None
+        finally:
+            self.send_lock.release()
         return future
 
+    @staticmethod
+    def _can_recover(operation, exc):
+        return (operation in _RECOVERABLE_OPERATIONS
+                and getattr(exc, "code", None) == "SCHEDULER_DATABASE_BUSY"
+                and getattr(exc, "retryable", False) is True)
+
     def call(self, operation, payload=None, *, request_id=None):
-        try:
-            return self.submit(operation, payload, request_id=request_id).result(
-                TIMEOUT
-            )
-        except concurrent.futures.TimeoutError:
-            self.close()
-            raise _error() from None
+        request_id = request_id or uuid4().hex
+        end = time.monotonic() + DATABASE_RECOVERY_SECONDS
+        last_busy = None
+        while True:
+            remaining = min(TIMEOUT, end - time.monotonic())
+            # Never turn a known BUSY into an unknown short-tail timeout.
+            # A retry needs the full round budget, including owner queue time.
+            if last_busy is not None and remaining < TIMEOUT:
+                raise last_busy
+            if remaining <= 0:
+                raise _error()
+            round_end = time.monotonic() + remaining
+            try:
+                future = self.submit(operation, payload, request_id=request_id,
+                                     deadline=time.time() + remaining)
+                return future.result(max(0, min(round_end, end) - time.monotonic()))
+            except concurrent.futures.TimeoutError:
+                self.close()
+                raise _error() from None
+            except Exception as exc:
+                if not self._can_recover(operation, exc):
+                    raise
+                last_busy = exc
+                if end - time.monotonic() <= DATABASE_RECOVERY_DELAY:
+                    raise
+                if self.closed_event.wait(DATABASE_RECOVERY_DELAY):
+                    raise _error() from None
 
     async def acall(self, operation, payload=None, *, request_id=None):
-        try:
-            # Sending is short and bounded, and never holds the event loop during
-            # socket backpressure. The single reader resolves the future.
-            future = await asyncio.to_thread(
-                self.submit, operation, payload, request_id=request_id
-            )
-            return await asyncio.wait_for(asyncio.wrap_future(future), TIMEOUT)
-        except TimeoutError:
-            self.close()
-            raise _error() from None
+        request_id = request_id or uuid4().hex
+        end = time.monotonic() + DATABASE_RECOVERY_SECONDS
+        last_busy = None
+        while True:
+            remaining = min(TIMEOUT, end - time.monotonic())
+            # Never turn a known BUSY into an unknown short-tail timeout.
+            # A retry needs the full round budget, including owner queue time.
+            if last_busy is not None and remaining < TIMEOUT:
+                raise last_busy
+            if remaining <= 0:
+                raise _error()
+            try:
+                async with asyncio.timeout(remaining):
+                    future = await asyncio.to_thread(self.submit, operation, payload,
+                        request_id=request_id, deadline=time.time() + remaining)
+                    return await asyncio.wrap_future(future)
+            except TimeoutError:
+                self.close()
+                raise _error() from None
+            except Exception as exc:
+                if not self._can_recover(operation, exc):
+                    raise
+                last_busy = exc
+                if end - time.monotonic() <= DATABASE_RECOVERY_DELAY:
+                    raise
+                await asyncio.sleep(DATABASE_RECOVERY_DELAY)
+                if self.closed:
+                    raise _error() from None
 
 
 class RemoteBudget:
