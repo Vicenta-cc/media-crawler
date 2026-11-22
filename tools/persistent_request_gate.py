@@ -185,7 +185,7 @@ class RequestScheduler:
     def try_acquire(self, operation='api', *, lease_seconds=None):
         result = _try_reserve_scopes(self.db_path, [self.platform], operation,
             lease_seconds, self._clock(),
-            {self.platform: (self.jitter, self.lengthen_only_jitter)})
+            {self.platform: (self.jitter, self.lengthen_only_jitter)}, clock=self._clock)
         return result['delay'], result['scope_tokens'].get(self.platform), result['reason']
 
     def release(self, token):
@@ -376,7 +376,7 @@ def reservation_transaction(connection, safety_fence):
         connection.close()
 
 
-def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitter_options=None, safety_fence=None, authority=None):
+def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitter_options=None, safety_fence=None, authority=None, *, clock=None):
     from tools.authority_ledger import deny_worker_database
     deny_worker_database()
     scopes = _scope_ids(scope_ids)
@@ -384,14 +384,24 @@ def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitte
     if not math.isfinite(now) or (lease_seconds is not None and
             (not math.isfinite(lease_seconds) or lease_seconds <= 0)):
         raise ValueError('invalid reservation time or lease')
+    def refresh_time(previous):
+        current = float(clock()) if clock is not None else previous
+        if not math.isfinite(current):
+            raise ValueError('invalid reservation time')
+        # A backwards wall-clock adjustment must not move this decision earlier.
+        return max(previous, current)
+
     pending = []
-    target, reason = now, 'ready'
     with reservation_transaction(sqlite3.connect(db_path, timeout=.2), safety_fence) as c:
         if authority:
             from tools.authority_ledger import lookup, record
             previous = lookup(c, authority)
             if previous is not None:
                 return previous
+        # Waiting for the writer lock must not consume the new request's interval.
+        # Omitting clock preserves the explicit, frozen now used by simulations.
+        now = refresh_time(now)
+        target, reason = now, 'ready'
         validate_safety_connection(c, safety_fence, now)
         for scope in scopes:
             policy_row = c.execute('SELECT limits_json FROM request_scheduler_policy WHERE platform=?', (scope,)).fetchone()
@@ -445,6 +455,18 @@ def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitte
             if authority:
                 record(c, authority, result)
             return result
+        lease_pid, identity = None, None
+        if lease_seconds is not None:
+            from tools.authority_ledger import process_start
+            lease_pid = authority['pid'] if authority else os.getpid()
+            identity = (authority.get('start_identity') if authority else None) or process_start(lease_pid)
+            if not identity:
+                raise RuntimeError('PROXY_UNAVAILABLE')
+        # Identity checks can be slow (notably the ps fallback). Debit at the
+        # admission decision, after that work, rather than backdating the grant.
+        # This is an admission timestamp, not a guarantee about later network I/O.
+        now = refresh_time(now)
+        validate_safety_connection(c, safety_fence, now)
         tokens = {}
         for scope, times, interval, media_interval, jitter, lengthen_only in pending:
             times.append(now)
@@ -455,12 +477,7 @@ def _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds, now, jitte
                 c.execute("INSERT INTO request_scheduler_channels(platform,channel,next_at,last_start) VALUES (?,'media',?,?) ON CONFLICT(platform,channel) DO UPDATE SET next_at=excluded.next_at,last_start=excluded.last_start", (scope, now + media_interval, now))
             if lease_seconds is not None:
                 token = uuid4().hex
-                c.execute('INSERT INTO request_scheduler_leases VALUES (?,?,?,?)', (token, scope, authority['pid'] if authority else os.getpid(), now + lease_seconds))
-                from tools.authority_ledger import process_start
-                lease_pid = authority['pid'] if authority else os.getpid()
-                identity = (authority.get('start_identity') if authority else None) or process_start(lease_pid)
-                if not identity:
-                    raise RuntimeError('PROXY_UNAVAILABLE')
+                c.execute('INSERT INTO request_scheduler_leases VALUES (?,?,?,?)', (token, scope, lease_pid, now + lease_seconds))
                 c.execute('INSERT INTO crawler_authority_process_leases VALUES(?,?,?)',(token,lease_pid,identity))
                 tokens[scope] = token
         result = dict(delay=0., reason='ready', scope_tokens=tokens)
@@ -478,7 +495,8 @@ def try_reserve_scopes(db_path, scope_ids, operation='api', lease_seconds=None, 
     """
     try:
         return _try_reserve_scopes(db_path, scope_ids, operation, lease_seconds,
-                                   time.time() if now is None else now, safety_fence=safety_fence)
+                                   time.time() if now is None else now, safety_fence=safety_fence,
+                                   clock=time.time if now is None else None)
     except sqlite3.OperationalError as exc:
         if 'no such table' in str(exc).lower():
             raise RuntimeError('SCHEDULER_POLICY_CONFLICT') from None
