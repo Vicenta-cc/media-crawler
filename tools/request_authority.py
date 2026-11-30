@@ -7,6 +7,7 @@ inherit it. A single reader dispatches replies, including synchronous callers.
 import asyncio
 import concurrent.futures
 import json
+import math
 import os
 import socket
 import select
@@ -117,6 +118,12 @@ class AuthorityClient:
                         error = CollectionRouteError(reply.get("error", "PROXY_UNAVAILABLE"))
                         error.retryable = (error.code == "SCHEDULER_DATABASE_BUSY"
                                            and reply.get("retryable") is True)
+                        if error.retryable and reply.get("retry_phase") == "execution_claim":
+                            error.retry_phase = "execution_claim"
+                        retry_until = reply.get("retry_until")
+                        if (error.retryable and type(retry_until) in (int, float)
+                                and math.isfinite(retry_until)):
+                            error.retry_until = retry_until
                         self._resolve(future, error=error)
 
         except (OSError, ValueError, KeyError, TypeError):
@@ -198,19 +205,30 @@ class AuthorityClient:
 
     @staticmethod
     def _can_recover(operation, exc):
-        return (operation in _RECOVERABLE_OPERATIONS
+        return ((operation in _RECOVERABLE_OPERATIONS
+                 or getattr(exc, "retry_phase", None) == "execution_claim")
                 and getattr(exc, "code", None) == "SCHEDULER_DATABASE_BUSY"
                 and getattr(exc, "retryable", False) is True)
+
+    @staticmethod
+    def _recovery_end(exc, end, hinted):
+        expiry = getattr(exc, "retry_until", None)
+        if type(expiry) in (int, float) and math.isfinite(expiry):
+            confirmed_end = time.monotonic() + max(0, expiry - time.time())
+            return (min(end, confirmed_end) if hinted else confirmed_end), True
+        return end, hinted
 
     def call(self, operation, payload=None, *, request_id=None):
         request_id = request_id or uuid4().hex
         end = time.monotonic() + DATABASE_RECOVERY_SECONDS
         last_busy = None
+        hinted = False
         while True:
             remaining = min(TIMEOUT, end - time.monotonic())
-            # Never turn a known BUSY into an unknown short-tail timeout.
-            # A retry needs the full round budget, including owner queue time.
-            if last_busy is not None and remaining < TIMEOUT:
+            # Keep queue headroom for concurrent checks. Only consume has a
+            # five-second grant deadline: its confirmed window allows a tail
+            # RPC with margin over the .2s DB wait. Unknown timeout never replays.
+            if last_busy is not None and remaining < (min(.5, TIMEOUT) if hinted and operation == "consume" else TIMEOUT):
                 raise last_busy
             if remaining <= 0:
                 raise _error()
@@ -225,6 +243,7 @@ class AuthorityClient:
             except Exception as exc:
                 if not self._can_recover(operation, exc):
                     raise
+                end, hinted = self._recovery_end(exc, end, hinted)
                 last_busy = exc
                 if end - time.monotonic() <= DATABASE_RECOVERY_DELAY:
                     raise
@@ -235,11 +254,13 @@ class AuthorityClient:
         request_id = request_id or uuid4().hex
         end = time.monotonic() + DATABASE_RECOVERY_SECONDS
         last_busy = None
+        hinted = False
         while True:
             remaining = min(TIMEOUT, end - time.monotonic())
-            # Never turn a known BUSY into an unknown short-tail timeout.
-            # A retry needs the full round budget, including owner queue time.
-            if last_busy is not None and remaining < TIMEOUT:
+            # Keep queue headroom for concurrent checks. Only consume has a
+            # five-second grant deadline: its confirmed window allows a tail
+            # RPC with margin over the .2s DB wait. Unknown timeout never replays.
+            if last_busy is not None and remaining < (min(.5, TIMEOUT) if hinted and operation == "consume" else TIMEOUT):
                 raise last_busy
             if remaining <= 0:
                 raise _error()
@@ -254,6 +275,7 @@ class AuthorityClient:
             except Exception as exc:
                 if not self._can_recover(operation, exc):
                     raise
+                end, hinted = self._recovery_end(exc, end, hinted)
                 last_busy = exc
                 if end - time.monotonic() <= DATABASE_RECOVERY_DELAY:
                     raise

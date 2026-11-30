@@ -106,6 +106,9 @@ class AbstractCrawler(ABC):
         return True
 
     def raise_account_auth_invalid(self) -> None:
+        from tools.read_result import enabled, AuthenticationRejected
+        if enabled():
+            raise AuthenticationRejected()
         raise RuntimeError(f"{ACCOUNT_AUTH_INVALID_MARKER}: selected account login state is no longer valid")
 
     @asynccontextmanager

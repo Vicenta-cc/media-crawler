@@ -114,7 +114,8 @@ async def publish(crawler, store):
         await douyin_store.update_douyin_aweme(aweme_item=item)
         for comment in store.comments(content_id):
             await douyin_store.update_dy_aweme_comment(content_id, comment)
-    summary = read_summary(store.path, store.options["scope_id"], store.query_id, store.batch_id)
+    summary = (store.summary() if hasattr(store, "summary") else
+               read_summary(store.path, store.options["scope_id"], store.query_id, store.batch_id))
     summary.update({key: store.options[key] for key in ("scope_id", "query_id", "batch_id")})
     root = Path(config.SAVE_DATA_PATH) / "douyin" / "collection_status"
     root.mkdir(parents=True, exist_ok=True)
@@ -162,10 +163,18 @@ async def search(crawler):
         "skip_profile_verify_regex": config.DY_SKIP_PROFILE_VERIFY_REGEX,
     }
     source_keyword_var.set(keyword)
-    store = ContinuationStore(config.DY_GEOGRAPHIC_CONTINUATION)
+    options = config.DY_GEOGRAPHIC_CONTINUATION
+    if options.get("version") == "dy-geographic-continuation-v3":
+        from tools.geographic_continuation_v3 import ContinuationStore as SessionStore
+        parameters["search_page_limit"] = max(1, int(config.DY_SEARCH_MAX_PAGES))
+        store = SessionStore(options)
+    else:
+        store = ContinuationStore(options)
     try:
         if store.begin(parameters, limit):
             await publish(crawler, store)
+            if hasattr(store, "finish_success"):
+                store.finish_success()
             return
         count = store.batch_count()
         while count < limit:
@@ -191,8 +200,16 @@ async def search(crawler):
                 if page["data"]:
                     record_content_ok()
                 elif state["page"] > start_page and page.get("status_code") in (None, 0, "0"):
-                    record_silent_risk("search")
+                    from tools.read_result import enabled
+                    if not enabled():
+                        record_silent_risk("search")
             items = page["data"]
+            if not items:
+                from tools.read_result import enabled, EmptyOutputError
+                if enabled():
+                    # The page and its request charge are already durable. Do not
+                    # mark the logical batch exhausted or discard completed items.
+                    raise EmptyOutputError()
             for entry in items[state["position"]:]:
                 if count >= limit:
                     break
@@ -222,5 +239,18 @@ async def search(crawler):
         await fence(crawler)
         store.complete_batch()
         await publish(crawler, store)
+        if hasattr(store, "finish_success"):
+            store.finish_success()
+    except BaseException as error:
+        if hasattr(store, "reconcile_failure"):
+            try:
+                reconciled = store.reconcile_failure(error)
+            except BaseException as reconciliation_error:
+                raise RuntimeError("GEOGRAPHIC_CONTINUATION_RESULT_UNKNOWN") from reconciliation_error
+            if not reconciled:
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                raise RuntimeError("GEOGRAPHIC_CONTINUATION_RESULT_UNKNOWN") from error
+        raise
     finally:
         store.close()

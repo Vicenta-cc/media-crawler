@@ -28,6 +28,9 @@ def uncertain():
 def parse_options(value):
     if isinstance(value, str):
         value = json.loads(value)
+    if isinstance(value, dict) and value.get("version") == "dy-geographic-continuation-v3":
+        from tools.geographic_continuation_v3 import parse_options as parse_v3
+        return parse_v3(value)
     if not isinstance(value, dict) or set(value) != {"state_path", "scope_id", "query_id", "batch_id"}:
         raise ValueError("invalid geographic continuation options")
     if any(not isinstance(v, str) or not v or len(v) > 4096 or "\x00" in v for v in value.values()):
@@ -41,6 +44,7 @@ def parse_options(value):
 
 
 class ContinuationStore:
+    version = VERSION
     def __init__(self, options):
         self.options = parse_options(options)
         self.path = Path(self.options["state_path"])
@@ -86,7 +90,7 @@ class ContinuationStore:
                     reason TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(account_id,author_id));
             """)
-            expected = {"version": VERSION, "scope_id": self.options["scope_id"]}
+            expected = {"version": self.version, "scope_id": self.options["scope_id"]}
             actual = dict(self.db.execute("SELECT key,value FROM geo_meta"))
             if actual and actual != expected:
                 raise ValueError("geographic continuation scope mismatch")

@@ -303,8 +303,15 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
                                 response = await client.request(method, url, timeout=timeout, follow_redirects=False, **kwargs)
                         except httpx.HTTPError as exc:
                             if bound is not None:
-                                from tools.bound_proxy import transport_error_code
-                                raise await self._authority_safe_call(bound.fail, transport_error_code(exc, managed=bound.snapshot.managed)) from None
+                                from tools.bound_proxy import transport_error_code, _probe_transport_cause
+                                code = transport_error_code(exc, managed=bound.snapshot.managed)
+                                cause, number = _probe_transport_cause(exc)
+                                utils.logger.warning(
+                                    "BUSINESS_HTTP_FAILURE code=%s cause=%s errno=%s",
+                                    code, cause,
+                                    number if type(number) is int and -4095 <= number <= 4095 else "unknown",
+                                )
+                                raise await self._authority_safe_call(bound.fail, code) from None
                             raise
                         if bound is not None and response.status_code == 407:
                             raise await self._authority_safe_call(bound.fail, 'PROXY_AUTH_FAILED')
@@ -362,7 +369,8 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             diagnostic = self._response_diagnostic(response, payload, url, reason="verification_signal")
             message = "ACCOUNT_VERIFY: " + json.dumps(diagnostic, ensure_ascii=False)
             utils.logger.error(message)
-            raise DataFetchError(message)
+            from .exception import PlatformVerificationError
+            raise PlatformVerificationError(message)
         if response.status_code >= 400:
             raise DataFetchError(f"HTTP {response.status_code}")
         if payload is None:
@@ -426,6 +434,8 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             browser_context,
             urls=self.cookie_urls,
         )
+        self._explicit_auth_negative = (local_storage.get("HasUserLogin") == "0"
+                                        or cookie_dict.get("LOGIN_STATUS") == "0")
         return cookie_dict.get("LOGIN_STATUS") == "1"
 
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
@@ -506,6 +516,10 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         headers.setdefault("x-tt-argus", "1")
         res = await self.get("/aweme/v1/web/aweme/detail/", params, headers, operation=operation)
         detail = res.get("aweme_detail")
+        if not detail:
+            from tools.read_result import enabled, EmptyOutputError
+            if enabled():
+                raise EmptyOutputError()
         if pacing.is_ok_status(res) and not detail and not pacing.is_unavailable_content(res):
             pacing.record_silent_risk("aweme_detail")
         elif detail:

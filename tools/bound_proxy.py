@@ -675,26 +675,44 @@ class BoundProxySession:
         return self.snapshot.proxy_id
 
     def fail(self, code):
-        error = CollectionRouteError(code)
-        self._stopped = error.code
+        recoverable = {'PROXY_CONNECTION_REFUSED', 'PROXY_TRANSPORT_FAILED'}
+        code = CollectionRouteError(code).code
+        # A late transport exception must not erase a prior safety/unknown stop.
+        if self._stopped and self._stopped not in recoverable:
+            code = self._stopped
         if self.authority:
             try:
-                self.authority.call('fail', dict(code=error.code))
-            except CollectionRouteError:
-                pass
-            if error.code in {'PROXY_AUTH_FAILED','PROXY_CONNECTION_REFUSED','PROXY_TRANSPORT_FAILED','PROXY_EXPIRED','PROXY_EXIT_CHANGED'}:
-                self._event(error.code)
-            return error
-        transport=error.code in {'PROXY_AUTH_FAILED','PROXY_CONNECTION_REFUSED','PROXY_TRANSPORT_FAILED','PROXY_EXPIRED','PROXY_EXIT_CHANGED'}
+                code = CollectionRouteError(self.authority.call('fail', dict(code=code))).code
+            except CollectionRouteError as error:
+                code = error.code
+            if self._stopped and self._stopped not in recoverable:
+                code = self._stopped
+            self._stopped = code
+            if code in {'PROXY_AUTH_FAILED','PROXY_CONNECTION_REFUSED','PROXY_TRANSPORT_FAILED','PROXY_EXPIRED','PROXY_EXIT_CHANGED'}:
+                self._event(code)
+            return CollectionRouteError(code)
+        transport = code in {'PROXY_AUTH_FAILED','PROXY_CONNECTION_REFUSED','PROXY_TRANSPORT_FAILED','PROXY_EXPIRED','PROXY_EXIT_CHANGED'}
         if transport or (not self.snapshot.managed and not self.maintenance_only):
             try:
                 with self.budget._connect() as db:
-                    db.execute('INSERT OR REPLACE INTO collection_route_health VALUES(?,?,?)',
-                               (self._health_key(), self.snapshot.config_revision, error.code))
-            except sqlite3.Error:
-                pass
-            self._event(error.code)
-        return error
+                    # Selection and write share the write transaction. Another
+                    # process's hard stop wins over a delayed transport failure.
+                    db.execute("""INSERT INTO collection_route_health VALUES(?,?,?)
+                        ON CONFLICT(proxy_id,config_revision) DO UPDATE SET stop_code=excluded.stop_code
+                        WHERE collection_route_health.stop_code IN
+                            ('PROXY_TRANSPORT_FAILED','PROXY_CONNECTION_REFUSED')""",
+                        (self._health_key(), self.snapshot.config_revision, code))
+                    code = db.execute('SELECT stop_code FROM collection_route_health WHERE proxy_id=? AND config_revision=?',
+                        (self._health_key(), self.snapshot.config_revision)).fetchone()[0]
+            except sqlite3.Error as error:
+                code = ('SCHEDULER_DATABASE_BUSY' if
+                    getattr(error, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_BUSY
+                    else 'PROXY_UNAVAILABLE')
+            if self._stopped and self._stopped not in recoverable:
+                code = self._stopped
+            self._event(code)
+        self._stopped = code
+        return CollectionRouteError(code)
 
     async def open_context(self, context, context_id=None, on_probe_page=None):
         await self.check_stop_async()
@@ -734,7 +752,7 @@ class BoundProxySession:
                             reason=getattr(self,'_reservation_stop_reason',None) or ('BOUND_REQUEST_GUARD' if isinstance(exc,CollectionRouteError) else 'BOUND_DATABASE_GUARD' if isinstance(exc,sqlite3.Error) else 'BOUND_RUNTIME_GUARD')
                             self.record_browser_guard_stop(reason)
                             await route.abort()
-                            self._stop_background()
+                            self._stop_background(exc.code if isinstance(exc, CollectionRouteError) else None)
                             return
                     # Preserve later document/page guards and route handlers.
                     await route.fallback()
@@ -847,8 +865,10 @@ class BoundProxySession:
     def _stop_background(self, reason=None):
         if reason is not None:self.record_browser_guard_stop(reason)
         # Admission and cooldown stops are local safety decisions.
-        if self._stopped != 'SCHEDULER_DATABASE_BUSY':
-            self._stopped='PROXY_UNAVAILABLE'
+        if self._stopped is None:
+            self._stopped = reason if reason in {
+                'PROXY_TRANSPORT_FAILED', 'PROXY_CONNECTION_REFUSED',
+            } else 'PROXY_UNAVAILABLE'
         if self.context is not None:
             self._spawn_background(self._close_for_stop())
 

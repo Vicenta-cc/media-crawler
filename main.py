@@ -68,6 +68,8 @@ class CrawlerFactory:
 
 
 crawler: Optional[AbstractCrawler] = None
+_read_error = None
+_read_main_finished = False
 
 
 def _flush_excel_if_needed() -> None:
@@ -97,7 +99,7 @@ async def _generate_wordcloud_if_needed() -> None:
         print(f"[Main] Error generating wordcloud: {e}")
 
 
-async def main() -> None:
+async def _main() -> None:
     global crawler
 
     args = await cmd_arg.parse_cmd()
@@ -119,13 +121,28 @@ async def main() -> None:
     await _generate_wordcloud_if_needed()
 
 
-async def async_cleanup() -> None:
+async def main() -> None:
+    global _read_error, _read_main_finished
+    try:
+        from tools.read_result import initialize
+        initialize()
+        await _main()
+    except BaseException as exc:
+        _read_error = exc
+        raise
+    finally:
+        _read_main_finished = True
+
+
+async def _async_cleanup() -> None:
     global crawler
     if crawler:
         if getattr(crawler, "cdp_manager", None):
             try:
                 await crawler.cdp_manager.cleanup(force=True)
             except Exception as e:
+                from tools.read_result import cleanup_failed
+                cleanup_failed()
                 error_msg = str(e).lower()
                 if "closed" not in error_msg and "disconnected" not in error_msg:
                     print(f"[Main] Error cleaning up CDP browser: {e}")
@@ -134,12 +151,26 @@ async def async_cleanup() -> None:
             try:
                 await crawler.browser_context.close()
             except Exception as e:
+                from tools.read_result import cleanup_failed
+                cleanup_failed()
                 error_msg = str(e).lower()
                 if "closed" not in error_msg and "disconnected" not in error_msg:
                     print(f"[Main] Error closing browser context: {e}")
 
     if config.SAVE_DATA_OPTION in ("db", "sqlite"):
         await db.close()
+
+
+async def async_cleanup() -> None:
+    from tools.read_result import publish
+    try:
+        await _async_cleanup()
+    except BaseException:
+        # No receipt on failed/timed-out close. Parent must retain unknown.
+        raise
+    else:
+        if _read_main_finished:
+            publish(_read_error, cleanup_complete=True)
 
 if __name__ == "__main__":
     from tools.app_runner import run

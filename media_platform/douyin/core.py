@@ -58,6 +58,7 @@ from tools.collection_status import (
 )
 from var import crawler_type_var, source_keyword_var
 
+from tools import read_result
 from .client import DouYinClient
 from .exception import BrowserInitializationError, DataFetchError, EmptyCreatorProfileError, MediaDownloadError, PlatformRateLimitedError
 from .field import PublishTimeType, SearchSortType
@@ -122,6 +123,7 @@ class DouYinCrawler(AbstractCrawler):
             background_browser_mode = self._should_use_background_browser_mode()
             background_headless = self._resolve_background_headless() if background_browser_mode else False
 
+            read_result.set_phase("browser_start")
             await self._launch_browser_context(
                 playwright=playwright,
                 playwright_proxy=playwright_proxy_format,
@@ -130,8 +132,11 @@ class DouYinCrawler(AbstractCrawler):
             )
             await self.apply_account_auth_state(self.browser_context)
             self._page_retry_count = 0
+            read_result.set_phase("homepage")
             await self._open_index_page()
+            read_result.set_phase("login_readiness")
             await self._check_login_with_page_recovery(httpx_proxy_format)
+            read_result.set_phase(config.CRAWLER_TYPE if config.CRAWLER_TYPE in {"search", "detail"} else "unknown")
             crawler_type_var.set(config.CRAWLER_TYPE)
             if config.CRAWLER_TYPE == "search":
                 # Search for notes and retrieve their comment information.
@@ -154,7 +159,11 @@ class DouYinCrawler(AbstractCrawler):
             except BaseException:
                 try:
                     await self._close_current_browser()
-                except Exception as cleanup_error:
+                except BaseException as cleanup_error:
+                    # A close cancellation must not erase the operation failure.
+                    # Retaining it does NOT certify cleanup: the receipt stays
+                    # ineligible when any part of closing was interrupted.
+                    read_result.cleanup_failed()
                     utils.logger.warning(f"Browser cleanup failed: {type(cleanup_error).__name__}")
                 raise
             else:
@@ -228,7 +237,7 @@ class DouYinCrawler(AbstractCrawler):
 
     async def _retry_page_initialization(self) -> bool:
         # Navigation and login-check recovery share ONE budget for this startup.
-        retries = max(0, int(getattr(config, "DY_PAGE_LOAD_RETRIES", 2)))
+        retries = 0 if read_result.enabled() else max(0, int(getattr(config, "DY_PAGE_LOAD_RETRIES", 2)))
         used = getattr(self, "_page_retry_count", 0)
         if used >= retries:
             return False
@@ -287,10 +296,13 @@ class DouYinCrawler(AbstractCrawler):
                 if self._index_http_status == 429:
                     raise PlatformRateLimitedError("PLATFORM_RATE_LIMITED: homepage HTTP 429")
                 if self._index_http_status in (401, 403):
-                    raise DataFetchError("ACCOUNT_VERIFY: homepage access denied")
+                    from .exception import PlatformVerificationError
+                    raise PlatformVerificationError("ACCOUNT_VERIFY: homepage access denied")
                 return
             except PlaywrightTimeoutError:
                 # A slow document is not proof that the fixed proxy is dead.
+                if read_result.enabled():
+                    raise read_result.ReadFailure('PAGE_INITIALIZATION_TIMEOUT', 'search_timeout') from None
                 raise RuntimeError('PAGE_INITIALIZATION_TIMEOUT') from None
             except PlaywrightError as exc:
                 if self._bound_proxy_session is not None:
@@ -357,18 +369,27 @@ class DouYinCrawler(AbstractCrawler):
                     return True
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    if read_result.enabled() and not (ready and getattr(self.dy_client, "_explicit_auth_negative", False)):
+                        raise BrowserInitializationError("login_readiness_unconfirmed")
                     return False
                 await asyncio.sleep(min(.5, remaining))
 
     async def _close_current_browser(self) -> None:
-        if self.cdp_manager:
-            await self.cdp_manager.cleanup()
-            self.cdp_manager = None
-            return
+        try:
+            if self.cdp_manager:
+                await self.cdp_manager.cleanup()
+                self.cdp_manager = None
+                return
 
-        if getattr(self, "browser_context", None):
-            context, self.browser_context = self.browser_context, None
-            await context.close()
+            if getattr(self, "browser_context", None):
+                context = self.browser_context
+                await context.close()
+                self.browser_context = None
+        except BaseException:
+            # Keep the original handle for final cleanup. Neither cancellation
+            # nor dropping a Python reference proves the browser/driver stopped.
+            read_result.cleanup_failed()
+            raise
 
     async def search(self) -> None:
         if getattr(config, "DY_GEOGRAPHIC_CONTINUATION", None):
@@ -475,6 +496,10 @@ class DouYinCrawler(AbstractCrawler):
                     )
                     if posts_res.get("data") is None or posts_res.get("data") == []:
                         utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page} is empty,{posts_res.get('data')}`")
+                        from tools.read_result import enabled, EmptyOutputError
+                        if enabled():
+                            raise EmptyOutputError()
+                        # Legacy non-recovery callers retain their terminal-page behavior.
                         # A keyword may have no results; emptiness only signals
                         # risk after the previous page promised more.
                         if previous_has_more and posts_res.get("status_code") in (None, 0, "0"):
@@ -492,6 +517,7 @@ class DouYinCrawler(AbstractCrawler):
                     break
                 dy_search_id = posts_res.get("extra", {}).get("logid", "")
                 page_aweme_list = []
+                completed_page_ids = []
                 page_ids = []
                 for post_item in posts_res.get("data"):
                     if len(aweme_list) >= config.CRAWLER_MAX_NOTES_COUNT:
@@ -548,10 +574,16 @@ class DouYinCrawler(AbstractCrawler):
                         await self._enrich_author_profile(aweme_info)
                         await self._attach_route_provenance(aweme_info)
                         await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
-                
+                    completed_page_ids.append(aweme_id)
+
                 # Batch get note comments for the current page
                 if not config.STREAM_ITEMS:
                     await self.batch_get_note_comments(page_aweme_list)
+
+                if read_result.enabled() and completed_page_ids:
+                    identity = json.loads(os.environ[read_result.IDENTITY_ENV])
+                    for content_id in completed_page_ids:
+                        write_collection_status(content_id, "search", "complete", read_identity=identity)
 
                 # Sleep after each page navigation
                 completed_page = page
@@ -743,6 +775,11 @@ class DouYinCrawler(AbstractCrawler):
             self._raise_if_risk_halted()
             try:
                 result = await self.dy_client.get_video_by_id(aweme_id)
+                if not result:
+                    from tools.read_result import enabled, EmptyOutputError
+                    if enabled():
+                        write_collection_status(aweme_id, "detail", "failed", reason="empty_output")
+                        raise EmptyOutputError()
                 if not isinstance(result, dict) or str(result.get("aweme_id") or "") != str(aweme_id):
                     raise CollectionIncompleteError(
                         "COLLECTION_INCOMPLETE: missing_or_mismatched_detail"

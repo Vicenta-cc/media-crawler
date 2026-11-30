@@ -44,10 +44,23 @@ class MediaDownloadError(Exception):
 
 class PlatformRateLimitedError(DataFetchError):
     """Platform-wide cooldown: propagate without account rotation or media fallback."""
+    read_failure_kind = "rate_limit"
+    read_fault_scope = "shared"
+    read_failure_code = "PLATFORM_RATE_LIMITED"
+
+
+class PlatformVerificationError(DataFetchError):
+    read_failure_kind = "verification"
+    read_fault_scope = "account"
+    read_failure_code = "ACCOUNT_VERIFY"
 
 
 class BrowserInitializationError(RuntimeError):
     """Startup failed before collection; never evidence of an expired account."""
+
+    read_failure_kind = "browser_start"
+    read_fault_scope = "unknown"
+    read_failure_code = "BROWSER_INITIALIZATION_FAILED"
 
     def __init__(self, reason: str):
         super().__init__(f"BROWSER_INITIALIZATION_FAILED: {reason}")
