@@ -21,6 +21,7 @@
 # @Author  : relakkes@gmail.com
 # @Time    : 2024/1/14 18:46
 # @Desc    :
+import re
 from typing import List
 from urllib.parse import urlsplit
 
@@ -175,6 +176,34 @@ def _extract_music_download_url(aweme_detail: Dict) -> str:
     return music_url
 
 
+def _valid_sec_uid(value: object) -> bool:
+    return (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value) is not None
+            and not value.isdigit() and value.lower() not in {"undefined", "null", "none"})
+
+
+def _author_sec_uid(user_info: Dict) -> str:
+    sec_uid = user_info.get("sec_uid")
+    if isinstance(sec_uid, str) and _valid_sec_uid(sec_uid.strip()):
+        return sec_uid.strip()
+    # Only a canonical homepage in this author's own fields identifies them.
+    for key in ("profile_url", "homepage_url", "homepage", "user_url", "url"):
+        value = user_info.get(key)
+        if not isinstance(value, str):
+            continue
+        try:
+            parsed = urlsplit(value.strip())
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or parsed.netloc.lower() != "www.douyin.com":
+            continue
+        path = parsed.path.removesuffix("/")
+        if path.startswith("/user/"):
+            identity = path[len("/user/"):]
+            if _valid_sec_uid(identity):
+                return identity
+    return ""
+
+
 async def update_douyin_aweme(aweme_item: Dict):
     aweme_id = aweme_item.get("aweme_id")
     user_info = aweme_item.get("author", {})
@@ -186,7 +215,7 @@ async def update_douyin_aweme(aweme_item: Dict):
         "desc": aweme_item.get("desc", ""),
         "create_time": aweme_item.get("create_time"),
         "user_id": user_info.get("uid"),
-        "sec_uid": user_info.get("sec_uid"),
+        "sec_uid": _author_sec_uid(user_info),
         "short_user_id": user_info.get("short_id"),
         "user_unique_id": user_info.get("unique_id"),
         "user_signature": user_info.get("signature"),
@@ -243,7 +272,7 @@ async def update_dy_aweme_comment(aweme_id: str, comment_item: Dict):
         "aweme_id": aweme_id,
         "content": comment_item.get("text"),
         "user_id": user_info.get("uid"),
-        "sec_uid": user_info.get("sec_uid"),
+        "sec_uid": _author_sec_uid(user_info),
         "short_user_id": user_info.get("short_id"),
         "user_unique_id": user_info.get("unique_id"),
         "user_signature": user_info.get("signature"),

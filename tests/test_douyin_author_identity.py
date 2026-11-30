@@ -22,6 +22,9 @@ class RecordingStore:
     async def store_content(self, content_item: Dict):
         self.sink.append(content_item)
 
+    async def store_comment(self, comment_item: Dict):
+        self.sink.append(comment_item)
+
 
 @pytest.fixture
 def stored(monkeypatch) -> List[Dict]:
@@ -116,3 +119,24 @@ async def test_missing_author_ip_location_yields_empty_string(stored):
 
 def test_author_ip_location_column_exists():
     assert "author_ip_location" in DouyinAweme.__table__.columns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("identity", "expected"), [
+    ({"sec_uid": "actual", "homepage_url": "https://www.douyin.com/user/other"}, "actual"),
+    ({"sec_uid": "undefined", "profile_url": "https://www.douyin.com/user/null",
+      "homepage_url": "https://www.douyin.com/user/actual?from_tab_name=main"}, "actual"),
+    ({"uid": "123", "unique_id": "visible-handle", "url": "https://example.org/user/123"}, ""),
+    ({"sec_uid": "None", "profile_url": "https://www.douyin.com/video/123"}, ""),
+    ({"sec_uid": "not an id", "homepage_url": "https://www.douyin.com/user/actual"}, "actual"),
+    ({"sec_uid": "12345", "profile_url": "https://www.douyin.com/user/6789",
+      "homepage": "https://www.douyin.com/user/actual"}, "actual"),
+    ({"sec_uid": True, "homepage": "https://www.douyin.com/user/actual"}, "actual"),
+    ({"sec_uid": "a" * 257, "homepage": "https://www.douyin.com/user/" + "b" * 257}, ""),
+    ({"sec_uid": "0", "homepage_url": "https://www.douyin.com/user/not%2Fone-id"}, ""),
+])
+async def test_content_and_comments_keep_only_author_owned_homepage_identity(stored, identity, expected):
+    await douyin_store.update_douyin_aweme(aweme(identity))
+    await douyin_store.update_dy_aweme_comment(
+        "post", {"aweme_id": "post", "cid": "comment", "user": identity})
+    assert [item["sec_uid"] for item in stored] == [expected, expected]
