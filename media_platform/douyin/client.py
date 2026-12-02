@@ -378,7 +378,7 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             message = "platform response is empty or not valid JSON: " + json.dumps(diagnostic)
             if (method == "GET" and diagnostic["endpoint"] == "creator_profile"
                     and response.status_code == 200 and not response.content
-                    and diagnostic["content_type"] == "application/json"
+                    and diagnostic["content_type"] in {"application/json", "text/plain"}
                     and "Retry-After" not in response.headers):
                 raise EmptyCreatorProfileError(message)
             raise DataFetchError(message)

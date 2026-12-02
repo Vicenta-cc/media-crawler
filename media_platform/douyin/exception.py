@@ -26,7 +26,7 @@ class DataFetchError(RequestError):
 
 
 class EmptyCreatorProfileError(DataFetchError):
-    """The profile GET returned HTTP 200 with an empty JSON response body."""
+    """The profile GET returned HTTP 200 with a zero-byte JSON or plain-text body."""
 
 
 class IPBlockError(RequestError):

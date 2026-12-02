@@ -146,8 +146,8 @@ def creator_task(monkeypatch):
     return crawler
 
 
-def empty_profile():
-    return httpx.Response(200, headers={"Content-Type": "application/json; charset=utf-8"})
+def empty_profile(content_type="application/json; charset=utf-8"):
+    return httpx.Response(200, headers={"Content-Type": content_type})
 
 
 @pytest.mark.asyncio
@@ -169,12 +169,13 @@ async def test_search_enrichment_retries_empty_profile_once_before_caching(
 
 
 @pytest.mark.asyncio
-async def test_creator_task_recovers_and_reads_posts(creator_task):
+@pytest.mark.parametrize("content_type", ["application/json", "text/plain", "text/plain; charset=utf-8"])
+async def test_creator_task_recovers_and_reads_posts(creator_task, content_type):
     task = creator_task
     profile = {"status_code": 0, "user": {"sec_uid": "MS4wLjABtest"}}
     posts = [{"aweme_id": "1"}]
     task.dy_client._send = AsyncMock(side_effect=[
-        empty_profile(), httpx.Response(200, json=profile),
+        empty_profile(content_type), httpx.Response(200, json=profile),
         httpx.Response(200, json={"status_code": 0, "aweme_list": posts, "has_more": 0}),
     ])
     await task.get_creators_and_videos()
@@ -185,8 +186,9 @@ async def test_creator_task_recovers_and_reads_posts(creator_task):
 
 
 @pytest.mark.asyncio
-async def test_creator_task_stops_on_two_empty_responses(creator_task):
-    creator_task.dy_client._send = AsyncMock(return_value=empty_profile())
+@pytest.mark.parametrize("content_type", ["application/json", "text/plain", "text/plain; charset=utf-8"])
+async def test_creator_task_stops_on_two_empty_responses(creator_task, content_type):
+    creator_task.dy_client._send = AsyncMock(return_value=empty_profile(content_type))
     with pytest.raises(DataFetchError, match="主页资料连续两次返回 0 字节"):
         await creator_task.get_creators_and_videos()
     assert creator_task.dy_client._send.await_count == 2
@@ -194,8 +196,9 @@ async def test_creator_task_stops_on_two_empty_responses(creator_task):
 
 
 @pytest.mark.asyncio
-async def test_stop_during_retry_wait_prevents_second_request(creator_task):
-    creator_task.dy_client._send = AsyncMock(return_value=empty_profile())
+@pytest.mark.parametrize("content_type", ["application/json", "text/plain", "text/plain; charset=utf-8"])
+async def test_stop_during_retry_wait_prevents_second_request(creator_task, content_type):
+    creator_task.dy_client._send = AsyncMock(return_value=empty_profile(content_type))
     creator_task._bound_proxy_session.check_stop_async.side_effect = RuntimeError("stopped")
     with pytest.raises(RuntimeError, match="stopped"):
         await creator_task.get_creators_and_videos()
@@ -207,6 +210,9 @@ async def test_stop_during_retry_wait_prevents_second_request(creator_task):
     httpx.Response(401), httpx.Response(403),
     httpx.Response(200, json={"need_verify": True}),
     httpx.Response(200, headers={"Content-Type": "application/json", "Retry-After": "60"}),
+    httpx.Response(200, headers={"Content-Type": "text/plain", "Retry-After": "60"}),
+    httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"bad-json"),
+    httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"  "),
     httpx.Response(200, text="<html></html>"),
     httpx.Response(200, headers={"Content-Type": "application/json"}, content=b"bad-json"),
     module.PlatformRateLimitedError("PLATFORM_RATE_LIMITED"),
@@ -217,3 +223,24 @@ async def test_creator_task_does_not_retry_other_failures(creator_task, response
         await creator_task.get_creators_and_videos()
     creator_task.dy_client._send.assert_awaited_once()
     creator_task.fetch_creator_video_detail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plain_empty_profile_requires_managed_route_for_retry(creator_task):
+    creator_task._bound_proxy_session.snapshot.managed = False
+    creator_task.dy_client._send = AsyncMock(return_value=empty_profile("text/plain"))
+    with pytest.raises(DataFetchError):
+        await creator_task.get_creators_and_videos()
+    creator_task.dy_client._send.assert_awaited_once()
+    creator_task._bound_proxy_session.check_stop_async.assert_not_awaited()
+    creator_task.fetch_creator_video_detail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_plain_empty_posts_do_not_become_retryable_profile_error():
+    value = client()
+    value._send = AsyncMock(return_value=empty_profile("text/plain"))
+    with pytest.raises(DataFetchError) as error:
+        await value.get_all_user_aweme_posts("private-creator", AsyncMock())
+    assert not isinstance(error.value, module.EmptyCreatorProfileError)
+    value._send.assert_awaited_once()
