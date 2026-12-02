@@ -34,7 +34,7 @@ from playwright.async_api import BrowserContext
 import config
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
-from tools import utils
+from tools import read_result, utils
 from tools.httpx_util import make_async_client
 from tools.collection_route import CollectionRouteError
 from tools.persistent_request_gate import PersistentRequestGate, configured_gate, scheduler_db_path
@@ -376,11 +376,14 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         if payload is None:
             diagnostic = self._response_diagnostic(response, payload, url, reason=missing_reason)
             message = "platform response is empty or not valid JSON: " + json.dumps(diagnostic)
-            if (method == "GET" and diagnostic["endpoint"] == "creator_profile"
-                    and response.status_code == 200 and not response.content
+            if (method == "GET" and response.status_code == 200 and not response.content
                     and diagnostic["content_type"] in {"application/json", "text/plain"}
                     and "Retry-After" not in response.headers):
-                raise EmptyCreatorProfileError(message)
+                if diagnostic["endpoint"] == "creator_profile":
+                    raise EmptyCreatorProfileError(message)
+                if (diagnostic["endpoint"] == "post_detail" and config.CRAWLER_TYPE == "detail"
+                        and kwargs.get("operation") == "api" and read_result.enabled()):
+                    raise read_result.EmptyOutputError() from DataFetchError(message)
             raise DataFetchError(message)
         return payload
 
@@ -516,10 +519,8 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         headers.setdefault("x-tt-argus", "1")
         res = await self.get("/aweme/v1/web/aweme/detail/", params, headers, operation=operation)
         detail = res.get("aweme_detail")
-        if not detail:
-            from tools.read_result import enabled, EmptyOutputError
-            if enabled():
-                raise EmptyOutputError()
+        if not detail and read_result.enabled():
+            raise read_result.EmptyOutputError()
         if pacing.is_ok_status(res) and not detail and not pacing.is_unavailable_content(res):
             pacing.record_silent_risk("aweme_detail")
         elif detail:

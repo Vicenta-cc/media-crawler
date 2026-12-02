@@ -775,11 +775,8 @@ class DouYinCrawler(AbstractCrawler):
             self._raise_if_risk_halted()
             try:
                 result = await self.dy_client.get_video_by_id(aweme_id)
-                if not result:
-                    from tools.read_result import enabled, EmptyOutputError
-                    if enabled():
-                        write_collection_status(aweme_id, "detail", "failed", reason="empty_output")
-                        raise EmptyOutputError()
+                if not result and read_result.enabled():
+                    raise read_result.EmptyOutputError()
                 if not isinstance(result, dict) or str(result.get("aweme_id") or "") != str(aweme_id):
                     raise CollectionIncompleteError(
                         "COLLECTION_INCOMPLETE: missing_or_mismatched_detail"
@@ -789,6 +786,9 @@ class DouYinCrawler(AbstractCrawler):
                 utils.logger.info(f"[DouYinCrawler.get_aweme_detail] Sleeping for {slept:.2f} seconds after fetching aweme {aweme_id}")
                 write_collection_status(aweme_id, "detail", "complete")
                 return result
+            except read_result.EmptyOutputError:
+                write_collection_status(aweme_id, "detail", "failed", reason="empty_output")
+                raise
             except asyncio.CancelledError as ex:
                 write_collection_status(
                     aweme_id, "detail", "interrupted", reason=failure_reason(ex)
